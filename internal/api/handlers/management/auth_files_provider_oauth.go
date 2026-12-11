@@ -2174,7 +2174,7 @@ func (h *Handler) RequestWorkBuddyToken(c *gin.Context) {
 			return
 		}
 
-		CompleteOAuthSession(state)
+		CompleteOAuthSessionWithMetadata(state, map[string]any{"file_name": fileName})
 		log.Infof("WorkBuddy authentication successful! Token saved to %s", savedPath)
 	}()
 
@@ -2337,6 +2337,9 @@ func (h *Handler) GetAuthStatus(c *gin.Context) {
 			if signedOut, okSignedOut := metadata["signedOut"]; okSignedOut {
 				response["signedOut"] = signedOut
 			}
+		}
+		if fileName, okFile := metadata["file_name"].(string); okFile && strings.TrimSpace(fileName) != "" {
+			response["file_name"] = strings.TrimSpace(fileName)
 		}
 		c.JSON(http.StatusOK, response)
 		return

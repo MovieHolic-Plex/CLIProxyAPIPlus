@@ -393,3 +393,29 @@ func TestNormalizeWorkBuddyPayloadInvalidJSONUnchanged(t *testing.T) {
 		t.Fatalf("invalid JSON normalized to %q changed=%v, want exact input and false", out, changed)
 	}
 }
+
+func TestNormalizeWorkBuddyPayloadScrubsBare11128(t *testing.T) {
+	input := []byte(`{"model":"deepseek-v4.1-flash","stream":true,"stream_options":{"include_usage":true},"messages":[
+		{"role":"developer","content":"error 11128 happens when shape is wrong"},
+		{"role":"user","content":[{"type":"text","text":"literal 11128 inside part"}]},
+		{"role":"assistant","content":"safe text","reasoning_content":"seen 11128 before"}
+	]}`)
+	out, changed := NormalizeWorkBuddyPayload(input, nil, "")
+	if !changed {
+		t.Fatal("changed = false, want true")
+	}
+	if bytes.Contains(out, []byte("11128")) {
+		t.Fatalf("bare 11128 remained in payload: %s", out)
+	}
+	var obj map[string]any
+	if err := json.Unmarshal(out, &obj); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	msgs := workBuddyMessages(t, obj)
+	if msgs[0]["role"] != "system" {
+		t.Fatalf("developer role = %#v, want system", msgs[0]["role"])
+	}
+	if !bytes.Contains([]byte(msgs[0]["content"].(string)), []byte("11-128")) {
+		t.Fatalf("first content = %q, want scrubbed token", msgs[0]["content"])
+	}
+}

@@ -99,6 +99,63 @@ func NewProxyAwareHTTPClient(ctx context.Context, cfg *config.Config, auth *clip
 	return httpClient
 }
 
+var noCompressionTransportCache = NewTransportCache[string](DefaultTransportCacheCapacity)
+
+// NewProxyAwareNoCompressionHTTPClient builds a proxy-aware HTTP client with
+// Go's automatic Accept-Encoding: gzip injection disabled so outbound headers
+// match captured CLI wires exactly while reusing cached transports across calls.
+func NewProxyAwareNoCompressionHTTPClient(ctx context.Context, cfg *config.Config, auth *cliproxyauth.Auth, timeout time.Duration) (clientOut *http.Client) {
+	defer func() { clientOut = httptransport.Decorate(ctx, clientOut) }()
+	proxyURL := effectiveProxyURL(ctx, cfg, auth)
+	if proxyURL == "" && ctx != nil {
+		if rt, ok := ctx.Value("cliproxy.roundtripper").(http.RoundTripper); ok && rt != nil {
+			var transport http.RoundTripper = rt
+			if raw, ok := UnwrapStreamingIdleTimeout(rt).(*http.Transport); ok && raw != nil {
+				key := fmt.Sprintf("rt:%p", raw)
+				if cloned, err := noCompressionTransportCache.Get(key, func() (*http.Transport, error) {
+					c := raw.Clone()
+					c.DisableCompression = true
+					return c, nil
+				}); err == nil && cloned != nil {
+					transport = cloned
+				}
+			}
+			client := &http.Client{Transport: withStreamingIdleTimeout(transport)}
+			if timeout > 0 {
+				client.Timeout = timeout
+			}
+			return client
+		}
+	}
+	tr, err := noCompressionTransportCache.Get(proxyURL, func() (*http.Transport, error) {
+		var base *http.Transport
+		if proxyURL != "" {
+			base = buildProxyTransport(proxyURL)
+		}
+		if base == nil {
+			if def, ok := http.DefaultTransport.(*http.Transport); ok && def != nil {
+				base = def.Clone()
+			} else {
+				base = &http.Transport{}
+			}
+			tuneHTTPTransport(base)
+		} else {
+			base = base.Clone()
+		}
+		base.DisableCompression = true
+		return base, nil
+	})
+	if err != nil || tr == nil {
+		tr = &http.Transport{DisableCompression: true}
+		tuneHTTPTransport(tr)
+	}
+	client := &http.Client{Transport: withStreamingIdleTimeout(tr)}
+	if timeout > 0 {
+		client.Timeout = timeout
+	}
+	return client
+}
+
 // NewKiroProxyChainHTTPClient builds a Kiro-only ordered proxy chain. A
 // transport failure cools that proxy for 60 seconds and the next ready proxy
 // is attempted. Ported from kiro-lb src/upstream/http.rs (1581af9).

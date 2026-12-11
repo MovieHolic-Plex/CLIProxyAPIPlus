@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"net/http"
 	"strings"
 	"sync"
 	"time"
@@ -124,6 +125,10 @@ func (m *Manager) Register(ctx context.Context, auth *Auth) (*Auth, error) {
 	auth.RegistrationEpoch = m.authEpochs[auth.ID]
 	if existing, exists := m.auths[auth.ID]; exists && existing != nil {
 		auth.CredentialVersion = max(auth.CredentialVersion, existing.CredentialVersion) + 1
+		auth.AccountEpoch = max(auth.AccountEpoch, existing.AccountEpoch)
+		if !sameAuthAccountIdentity(existing, auth) {
+			auth.AccountEpoch++
+		}
 	} else if auth.CredentialVersion == 0 {
 		auth.CredentialVersion = 1
 	}
@@ -289,6 +294,15 @@ func (m *Manager) updateInternalLocked(ctx context.Context, base, auth *Auth, mo
 		m.mu.Unlock()
 		return nil, false, effects, fmt.Errorf("update auth %s: stale registration epoch %d != %d", auth.ID, base.RegistrationEpoch, existing.RegistrationEpoch)
 	}
+	// Do not let an in-flight refresh or prepare overwrite a credential that became permanently restricted.
+	if (mode == updateModeRefresh || mode == updateModePrepare) && IsAuthAccountRestricted(existing) {
+		m.mu.Unlock()
+		return nil, false, effects, &Error{
+			Code:       ErrorCodeAccountRestricted,
+			Message:    AccountRestrictedMessage,
+			HTTPStatus: http.StatusForbidden,
+		}
+	}
 	// Do not let an in-flight refresh overwrite credentials committed after its snapshot.
 	if mode == updateModeRefresh && base != nil && (existing.CredentialVersion != base.CredentialVersion || CredentialsChanged(base, existing)) {
 		if auth.CodexRefreshPatch == nil || !auth.CodexRefreshPatch.CanApplyTo(existing.Metadata) {
@@ -338,8 +352,12 @@ func (m *Manager) updateInternalLocked(ctx context.Context, base, auth *Auth, mo
 		existingVersion = 1
 	}
 	credChanged := CredentialsChanged(existing, auth)
+	auth.AccountEpoch = max(auth.AccountEpoch, existing.AccountEpoch)
 	if credChanged {
 		auth.CredentialVersion = max(auth.CredentialVersion, existingVersion) + 1
+		if mode != updateModeRefresh && !sameAuthAccountIdentity(existing, auth) {
+			auth.AccountEpoch++
+		}
 	} else {
 		auth.CredentialVersion = existingVersion
 	}
@@ -550,8 +568,12 @@ func (m *Manager) Load(ctx context.Context) error {
 		auth.Generation = 1
 		if prev, exists := previousAuths[auth.ID]; exists && prev != nil {
 			auth.CredentialVersion = max(auth.CredentialVersion, prev.CredentialVersion)
+			auth.AccountEpoch = max(auth.AccountEpoch, prev.AccountEpoch)
 			if CredentialsChanged(prev, auth) {
 				auth.CredentialVersion++
+				if !sameAuthAccountIdentity(prev, auth) {
+					auth.AccountEpoch++
+				}
 			}
 		}
 		if auth.CredentialVersion == 0 {

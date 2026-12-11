@@ -1,6 +1,8 @@
 package auth
 
 import (
+	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -29,6 +31,137 @@ const transientTransportErrorCode = ErrorCodeTransientTransport
 
 // ErrorCodeForceCooldown marks failures that must enforce credential cooldown.
 const ErrorCodeForceCooldown = "force_cooldown"
+
+// ErrorCodeAccountRestricted marks permanent account-level restrictions (e.g.
+// WorkBuddy 11140) that must disable the credential immediately and never retry.
+const ErrorCodeAccountRestricted = "workbuddy_account_restricted"
+
+// AccountRestrictedMessage is surfaced to operators and sellers when an account is restricted.
+const AccountRestrictedMessage = "restricted, appeal via SUBMIT_FEEDBACK"
+
+// IsAccountRestrictedError reports whether err signals a permanent account restriction.
+func IsAccountRestrictedError(err error) bool {
+	if err == nil {
+		return false
+	}
+	type accountRestrictedProvider interface {
+		IsAccountRestricted() bool
+	}
+	var arp accountRestrictedProvider
+	if errors.As(err, &arp) && arp != nil && arp.IsAccountRestricted() {
+		return true
+	}
+	var authErr *Error
+	return errors.As(err, &authErr) && authErr != nil && authErr.Code == ErrorCodeAccountRestricted
+}
+
+// IsAuthAccountRestricted reports whether auth is currently disabled due to an
+// upstream permanent account restriction (e.g. WorkBuddy 11140), as distinct
+// from an operator manually disabling an auth or re-enabling a previously
+// restricted auth.
+func IsAuthAccountRestricted(auth *Auth) bool {
+	if auth == nil || !auth.Disabled {
+		return false
+	}
+	if auth.LastError != nil && auth.LastError.Code == ErrorCodeAccountRestricted {
+		return true
+	}
+	if auth.Quota.Reason == ErrorCodeAccountRestricted {
+		return true
+	}
+	if strings.Contains(auth.StatusMessage, AccountRestrictedMessage) {
+		return true
+	}
+	if auth.Metadata != nil {
+		if msg, ok := auth.Metadata["status_message"].(string); ok && strings.Contains(msg, AccountRestrictedMessage) {
+			return true
+		}
+	}
+	return false
+}
+
+func authAccountUID(auth *Auth) string {
+	if auth == nil || auth.Metadata == nil {
+		return ""
+	}
+	for _, key := range []string{"uid", "user_id"} {
+		if v, ok := auth.Metadata[key].(string); ok {
+			if trimmed := strings.TrimSpace(v); trimmed != "" {
+				return trimmed
+			}
+		}
+	}
+	if accessToken, ok := auth.Metadata["access_token"].(string); ok && accessToken != "" {
+		parts := strings.Split(accessToken, ".")
+		if len(parts) >= 2 {
+			if payload, err := base64.RawURLEncoding.DecodeString(parts[1]); err == nil {
+				var claims struct {
+					Sub string `json:"sub"`
+				}
+				if err := json.Unmarshal(payload, &claims); err == nil {
+					if trimmed := strings.TrimSpace(claims.Sub); trimmed != "" {
+						return trimmed
+					}
+				}
+			}
+		}
+	}
+	return ""
+}
+
+// sameAuthAccountIdentity reports whether two auth records explicitly share the same
+// non-empty account UID (e.g. re-uploading a refreshed token for the same WorkBuddy account).
+func sameAuthAccountIdentity(a, b *Auth) bool {
+	uidA := authAccountUID(a)
+	uidB := authAccountUID(b)
+	return uidA != "" && uidA == uidB
+}
+
+// SyncDisabledStatusMetadata mirrors a disabled auth's StatusMessage into auth.Metadata
+// so every storage backend persists and restores restriction notices across restarts.
+func SyncDisabledStatusMetadata(auth *Auth) {
+	if auth == nil || auth.Metadata == nil {
+		return
+	}
+	if auth.Disabled && strings.TrimSpace(auth.StatusMessage) != "" {
+		auth.Metadata["status_message"] = strings.TrimSpace(auth.StatusMessage)
+	} else if !auth.Disabled {
+		delete(auth.Metadata, "status_message")
+	}
+}
+
+// RestoreDisabledStatusMessage restores StatusMessage on a disabled auth loaded from storage.
+func RestoreDisabledStatusMessage(auth *Auth, metadata map[string]any) {
+	if auth == nil || !auth.Disabled || metadata == nil {
+		return
+	}
+	if msg, ok := metadata["status_message"].(string); ok {
+		if trimmed := strings.TrimSpace(msg); trimmed != "" {
+			auth.StatusMessage = trimmed
+		}
+	}
+}
+
+type accountRestrictedObserverKey struct{}
+
+// WithAccountRestrictedObserver attaches a callback that records an upstream
+// permanent account restriction out-of-band even if the request context cancels.
+func WithAccountRestrictedObserver(ctx context.Context, fn func(error)) context.Context {
+	if ctx == nil || fn == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, accountRestrictedObserverKey{}, fn)
+}
+
+// NotifyAccountRestricted invokes any registered account-restriction observer on ctx.
+func NotifyAccountRestricted(ctx context.Context, err error) {
+	if ctx == nil || !IsAccountRestrictedError(err) {
+		return
+	}
+	if fn, ok := ctx.Value(accountRestrictedObserverKey{}).(func(error)); ok && fn != nil {
+		fn(err)
+	}
+}
 
 // Error describes an authentication related failure in a provider agnostic format.
 type Error struct {

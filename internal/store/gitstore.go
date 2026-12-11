@@ -477,6 +477,7 @@ func (s *GitTokenStore) Save(ctx context.Context, auth *cliproxyauth.Auth) (stri
 				syncPrimaryInfoMetadata(auth)
 			}
 			auth.Metadata["disabled"] = auth.Disabled
+			cliproxyauth.SyncDisabledStatusMetadata(auth)
 			if setter, ok := auth.Storage.(interface{ SetMetadata(map[string]any) }); ok {
 				setter.SetMetadata(auth.Metadata)
 			}
@@ -485,6 +486,7 @@ func (s *GitTokenStore) Save(ctx context.Context, auth *cliproxyauth.Auth) (stri
 			}
 		case auth.Metadata != nil:
 			auth.Metadata["disabled"] = auth.Disabled
+			cliproxyauth.SyncDisabledStatusMetadata(auth)
 			raw, errMarshal := json.Marshal(auth.Metadata)
 			if errMarshal != nil {
 				return "", fmt.Errorf("auth filestore: marshal metadata failed: %w", errMarshal)
@@ -766,6 +768,7 @@ func (s *GitTokenStore) readAuthFile(path, baseDir string) (*cliproxyauth.Auth, 
 	if disabled, ok := metadata["disabled"].(bool); ok && disabled {
 		auth.Disabled = true
 		auth.Status = cliproxyauth.StatusDisabled
+		cliproxyauth.RestoreDisabledStatusMessage(auth, metadata)
 	}
 	return auth, nil
 }

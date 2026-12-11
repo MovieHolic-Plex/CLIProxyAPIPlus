@@ -20,7 +20,6 @@ const workBuddyModelsFetchTimeout = 15 * time.Second
 var workBuddyModelPaths = []string{
 	"/v3/config",
 	"/v2/enterprises/personal/models",
-	"/console/enterprises/personal/models",
 }
 
 // FetchWorkBuddyModels discovers the global WorkBuddy catalog and falls back to the static snapshot.

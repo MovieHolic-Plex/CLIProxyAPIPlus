@@ -1,6 +1,7 @@
 package helps
 
 import (
+	"bytes"
 	"encoding/json"
 	"strings"
 )
@@ -17,9 +18,42 @@ var workBuddyEffortRank = map[string]int{
 	"max":     6,
 }
 
-// NormalizeWorkBuddyPayload applies the WorkBuddy outbound compatibility pipeline.
-// Reference: Sliverkiss/workbuddy2api, internal/upstream/payload.go, tool_pairing.go, and thinking.go.
+// NormalizeWorkBuddyPayload applies the WorkBuddy outbound compatibility pipeline
+// including bare 11128 token scrubbing.
 func NormalizeWorkBuddyPayload(src []byte, supportedEfforts []string, defaultEffort string) ([]byte, bool) {
+	return normalizeWorkBuddyPayload(src, supportedEfforts, defaultEffort, true)
+}
+
+// NormalizeWorkBuddyPayloadWithoutScrub applies the WorkBuddy outbound compatibility
+// pipeline without scrubbing bare 11128 tokens (used when ScrubWorkBuddyBlockedTokens
+// already ran before operator payload overrides).
+func NormalizeWorkBuddyPayloadWithoutScrub(src []byte, supportedEfforts []string, defaultEffort string) ([]byte, bool) {
+	return normalizeWorkBuddyPayload(src, supportedEfforts, defaultEffort, false)
+}
+
+// ScrubWorkBuddyBlockedTokens scrubs standalone "11128" literals from user/assistant
+// message fields and JSON string values in tool arguments.
+func ScrubWorkBuddyBlockedTokens(src []byte) ([]byte, bool) {
+	if len(src) == 0 || !bytes.Contains(src, []byte("11128")) {
+		return src, false
+	}
+	var obj map[string]any
+	dec := json.NewDecoder(bytes.NewReader(src))
+	dec.UseNumber()
+	if err := dec.Decode(&obj); err != nil {
+		return src, false
+	}
+	if !scrubWorkBuddyBlockedTokens(obj) {
+		return src, false
+	}
+	out, err := json.Marshal(obj)
+	if err != nil {
+		return src, false
+	}
+	return out, true
+}
+
+func normalizeWorkBuddyPayload(src []byte, supportedEfforts []string, defaultEffort string, scrubBlocked bool) ([]byte, bool) {
 	if len(src) == 0 {
 		return src, false
 	}
@@ -53,6 +87,9 @@ func NormalizeWorkBuddyPayload(src []byte, supportedEfforts []string, defaultEff
 	changed = injectWorkBuddyDeepSeekThinking(obj, defaultEffort) || changed
 	changed = normalizeWorkBuddyReasoningEffort(obj, supportedEfforts) || changed
 	changed = backfillWorkBuddyReasoningContent(obj) || changed
+	if scrubBlocked {
+		changed = scrubWorkBuddyBlockedTokens(obj) || changed
+	}
 
 	if !changed {
 		return src, false
@@ -152,6 +189,173 @@ func normalizeWorkBuddyToolChoice(obj map[string]any) bool {
 	default:
 		delete(obj, "tool_choice")
 		return true
+	}
+}
+
+// scrubWorkBuddyBlockedTokens neutralizes bare "11128" literals inside message text
+// payloads so upstream content filters do not falsely trigger 11128 channel blocks.
+func scrubWorkBuddyBlockedTokens(obj map[string]any) bool {
+	messages, ok := obj["messages"].([]any)
+	if !ok {
+		return false
+	}
+	changed := false
+	for _, raw := range messages {
+		msg, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		if scrubWorkBuddyMessageField(msg, "content") {
+			changed = true
+		}
+		if scrubWorkBuddyMessageField(msg, "reasoning_content") {
+			changed = true
+		}
+		if scrubWorkBuddyMessageField(msg, "reasoning") {
+			changed = true
+		}
+		if toolCalls, ok := msg["tool_calls"].([]any); ok {
+			for _, rawTC := range toolCalls {
+				tc, ok := rawTC.(map[string]any)
+				if !ok {
+					continue
+				}
+				fn, ok := tc["function"].(map[string]any)
+				if !ok {
+					continue
+				}
+				if args, ok := fn["arguments"].(string); ok {
+					if scrubbed, mod := scrubWorkBuddyToolArguments(args); mod {
+						fn["arguments"] = scrubbed
+						changed = true
+					}
+				}
+			}
+		}
+	}
+	return changed
+}
+
+func scrubStandalone11128(s string) (string, bool) {
+	if !strings.Contains(s, "11128") {
+		return s, false
+	}
+	var b strings.Builder
+	changed := false
+	for i := 0; i < len(s); {
+		idx := strings.Index(s[i:], "11128")
+		if idx < 0 {
+			if changed {
+				b.WriteString(s[i:])
+			}
+			break
+		}
+		pos := i + idx
+		end := pos + 5
+		prevDigit := pos > 0 && s[pos-1] >= '0' && s[pos-1] <= '9'
+		nextDigit := end < len(s) && s[end] >= '0' && s[end] <= '9'
+		if !prevDigit && !nextDigit {
+			if !changed {
+				b.Grow(len(s) + 8)
+				b.WriteString(s[:pos])
+				changed = true
+			} else {
+				b.WriteString(s[i:pos])
+			}
+			b.WriteString("11-128")
+			i = end
+			continue
+		}
+		if changed {
+			b.WriteString(s[i:end])
+		}
+		i = end
+	}
+	if !changed {
+		return s, false
+	}
+	return b.String(), true
+}
+
+func scrubJSONStrings11128(v any) (any, bool) {
+	switch typed := v.(type) {
+	case string:
+		return scrubStandalone11128(typed)
+	case []any:
+		changed := false
+		for i, item := range typed {
+			if next, mod := scrubJSONStrings11128(item); mod {
+				typed[i] = next
+				changed = true
+			}
+		}
+		return typed, changed
+	case map[string]any:
+		changed := false
+		for k, val := range typed {
+			if next, mod := scrubJSONStrings11128(val); mod {
+				typed[k] = next
+				changed = true
+			}
+		}
+		return typed, changed
+	default:
+		return v, false
+	}
+}
+
+func scrubWorkBuddyToolArguments(raw string) (string, bool) {
+	if !strings.Contains(raw, "11128") {
+		return raw, false
+	}
+	var parsed any
+	dec := json.NewDecoder(strings.NewReader(raw))
+	dec.UseNumber()
+	if err := dec.Decode(&parsed); err == nil {
+		scrubbed, mod := scrubJSONStrings11128(parsed)
+		if !mod {
+			return raw, false
+		}
+		encoded, errMarshal := json.Marshal(scrubbed)
+		if errMarshal != nil {
+			return raw, false
+		}
+		return string(encoded), true
+	}
+	return scrubStandalone11128(raw)
+}
+
+func scrubWorkBuddyMessageField(msg map[string]any, key string) bool {
+	val, exists := msg[key]
+	if !exists || val == nil {
+		return false
+	}
+	switch typed := val.(type) {
+	case string:
+		if scrubbed, mod := scrubStandalone11128(typed); mod {
+			msg[key] = scrubbed
+			return true
+		}
+		return false
+	case []any:
+		changed := false
+		for _, item := range typed {
+			part, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			for _, textKey := range []string{"text", "content"} {
+				if text, ok := part[textKey].(string); ok {
+					if scrubbed, mod := scrubStandalone11128(text); mod {
+						part[textKey] = scrubbed
+						changed = true
+					}
+				}
+			}
+		}
+		return changed
+	default:
+		return false
 	}
 }
 

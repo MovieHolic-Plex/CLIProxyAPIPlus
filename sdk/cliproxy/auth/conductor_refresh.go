@@ -586,7 +586,7 @@ func (m *Manager) tryRefreshAfterUnauthorized(ctx context.Context, auth *Auth, e
 	}
 	log.Debugf("unauthorized response for %s (%s), refreshing credentials before fallback", auth.Provider, auth.ID)
 	refreshed, errRefresh := m.refreshAuthForRequest(ctx, auth.ID, authAccessToken(auth))
-	if errRefresh != nil || refreshed == nil {
+	if errRefresh != nil || refreshed == nil || IsAuthAccountRestricted(refreshed) {
 		log.Debugf("credential refresh before fallback failed for %s (%s): %v", auth.Provider, auth.ID, errRefresh)
 		return auth, false
 	}
@@ -714,6 +714,13 @@ func (m *Manager) refreshAuthForRequestAtEpoch(ctx context.Context, id, failedAc
 	if registrationEpoch != 0 && auth.RegistrationEpoch != registrationEpoch {
 		return nil, errors.New("auth registration changed before refresh")
 	}
+	if IsAuthAccountRestricted(auth) {
+		return nil, &Error{
+			Code:       ErrorCodeAccountRestricted,
+			Message:    AccountRestrictedMessage,
+			HTTPStatus: http.StatusForbidden,
+		}
+	}
 	if hasDisabledInvalidGrantFailure(auth) && !forceRefresh {
 		return nil, errors.New("auth is disabled with invalid grant")
 	}
@@ -758,6 +765,11 @@ func (m *Manager) refreshAuthForRequestAtEpoch(ctx context.Context, id, failedAc
 		if current := m.auths[id]; current != nil {
 			if base != nil && current.RegistrationEpoch != base.RegistrationEpoch {
 				m.mu.Unlock()
+				return nil, err
+			}
+			if IsAuthAccountRestricted(current) {
+				m.mu.Unlock()
+				m.queueRefreshUnschedule(id)
 				return nil, err
 			}
 			if hasUnauthorizedAuthFailure(current) && !forceRefresh {
@@ -898,12 +910,24 @@ func (m *Manager) refreshAuthForRequestAtEpoch(ctx context.Context, id, failedAc
 	// Commit its result with context values intact; keep epoch checks and save ordering.
 	saved, errUpdate := m.UpdateRefreshedAuth(context.WithoutCancel(ctx), base, updated)
 	if errUpdate != nil {
+		if IsAccountRestrictedError(errUpdate) {
+			m.queueRefreshUnschedule(id)
+			return nil, errUpdate
+		}
 		// Warn, not debug: a restart after a lost persist fails with invalid_grant.
 		log.WithFields(log.Fields{"auth_id": auth.ID, "credential": auth.ID, "provider": auth.Provider}).Warnf("persist refreshed auth %s (%s) failed: %v", auth.Provider, auth.ID, errUpdate)
 		return nil, errUpdate
 	}
 	if saved == nil {
 		return nil, fmt.Errorf("auth %s not found", id)
+	}
+	if IsAuthAccountRestricted(saved) {
+		m.queueRefreshUnschedule(id)
+		return nil, &Error{
+			Code:       ErrorCodeAccountRestricted,
+			Message:    AccountRestrictedMessage,
+			HTTPStatus: http.StatusForbidden,
+		}
 	}
 	targetAuth := saved
 	supportedModels, regEpoch := registry.GetGlobalRegistry().GetModelsAndEpochForClient(id)

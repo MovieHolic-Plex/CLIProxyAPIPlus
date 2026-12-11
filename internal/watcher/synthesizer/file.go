@@ -203,8 +203,12 @@ func synthesizeFileAuths(ctx *SynthesisContext, fullPath string, data []byte) ([
 
 	disabled, _ := metadata["disabled"].(bool)
 	status := coreauth.StatusActive
+	statusMessage := ""
 	if disabled {
 		status = coreauth.StatusDisabled
+		if msg, ok := metadata["status_message"].(string); ok {
+			statusMessage = strings.TrimSpace(msg)
+		}
 	}
 
 	// Read per-account excluded models from the OAuth JSON file.
@@ -221,8 +225,9 @@ func synthesizeFileAuths(ctx *SynthesisContext, fullPath string, data []byte) ([
 		Provider: provider,
 		Label:    label,
 		Prefix:   prefix,
-		Status:   status,
-		Disabled: disabled,
+		Status:        status,
+		StatusMessage: statusMessage,
+		Disabled:      disabled,
 		Attributes: map[string]string{
 			coreauth.AttributeSource:        fullPath,
 			coreauth.AttributePath:          fullPath,

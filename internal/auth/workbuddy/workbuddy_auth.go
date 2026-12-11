@@ -22,14 +22,16 @@ import (
 )
 
 const (
-	// BaseURL is the WorkBuddy global service boundary.
-	BaseURL = "https://www.workbuddy.ai"
-	// DefaultDomain is the WorkBuddy account domain sent in X-Domain.
-	DefaultDomain = "www.workbuddy.ai"
-	// UserAgent identifies chat/model requests.
-	UserAgent = "WorkBuddy/5.5.4 WorkBuddy AI/5.5.4 CLI/2.137.1"
+	// BaseURL is the official CodeBuddy/WorkBuddy global service boundary (CLI 2.191.0).
+	BaseURL = "https://www.codebuddy.ai"
+	// DefaultDomain is the global account domain sent in X-Domain.
+	DefaultDomain = "www.codebuddy.ai"
+	// CLIVersion matches the captured official @tencent-ai/codebuddy-code release.
+	CLIVersion = "2.191.0"
+	// UserAgent identifies official CLI chat/model/auth requests.
+	UserAgent = "CLI/" + CLIVersion + " CodeBuddy/" + CLIVersion
 	// AuthUserAgent identifies the OAuth device-authorization requests.
-	AuthUserAgent = "CLI/2.63.2 CodeBuddy/2.63.2"
+	AuthUserAgent = UserAgent
 
 	statePath   = "/v2/plugin/auth/state"
 	tokenPath   = "/v2/plugin/auth/token"
@@ -256,12 +258,16 @@ func (a *WorkBuddyAuth) RefreshToken(ctx context.Context, accessToken, refreshTo
 		return nil, fmt.Errorf("workbuddy: failed to create refresh request: %w", err)
 	}
 	a.applyClientHeaders(req)
+	req.Header.Del("X-No-Authorization")
+	req.Header.Del("X-No-User-Id")
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-Domain", domain)
 	req.Header.Set("X-Refresh-Token", refreshToken)
 	req.Header.Set("X-Auth-Refresh-Source", "plugin")
 	req.Header.Set("Authorization", "Bearer "+accessToken)
-	req.Header.Set("X-User-Id", userID)
+	if userID != "" {
+		req.Header.Set("X-User-Id", userID)
+	}
 	req.Header.Set("X-Request-ID", strings.ReplaceAll(uuid.NewString(), "-", ""))
 
 	resp, err := a.httpClient.Do(req)
@@ -346,7 +352,7 @@ func (a *WorkBuddyAuth) DecodeUserID(accessToken string) (string, error) {
 	return claims.Sub, nil
 }
 
-// applyClientHeaders sets the Client/Origin header family shared by auth requests.
+// applyClientHeaders sets the official CLI header family shared by global auth requests.
 func (a *WorkBuddyAuth) applyClientHeaders(req *http.Request) {
 	if req == nil {
 		return
@@ -354,12 +360,13 @@ func (a *WorkBuddyAuth) applyClientHeaders(req *http.Request) {
 	req.Header.Set("Accept", "application/json, text/plain, */*")
 	req.Header.Set("X-Requested-With", "XMLHttpRequest")
 	req.Header.Set("X-CodeBuddy-Request", "1")
-	req.Header.Set("Origin", BaseURL)
-	req.Header.Set("Referer", BaseURL+"/")
-	req.Header.Set("Accept-Language", "en-US")
-	req.Header.Set("X-Product", "WorkBuddy")
+	req.Header.Set("X-Product", "SaaS")
+	req.Header.Set("X-IDE-Name", "CLI")
+	req.Header.Set("X-IDE-Type", "CLI")
+	req.Header.Set("X-IDE-Version", CLIVersion)
 	req.Header.Set("X-No-Enterprise-Id", "true")
 	req.Header.Set("X-No-Department-Info", "true")
+	req.Header.Set("X-No-Tenant-Id", "true")
 	req.Header.Set("X-Domain", DefaultDomain)
 	req.Header.Set("User-Agent", AuthUserAgent)
 }

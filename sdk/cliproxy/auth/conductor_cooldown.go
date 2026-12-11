@@ -728,8 +728,13 @@ func isStaleExecutionResult(result Result, current *Auth) bool {
 	if current == nil {
 		return false
 	}
-	staleVersion := result.CredentialVersion < current.CredentialVersion && (result.CredentialVersion > 0 || current.CredentialVersion > 1)
 	staleEpoch := result.RegistrationEpoch > 0 && result.RegistrationEpoch < current.RegistrationEpoch
+	if result.Error != nil && result.Error.Code == ErrorCodeAccountRestricted {
+		// Account-level permanent restriction applies across same-account token refreshes,
+		// but never across re-registration or external credential replacement.
+		return staleEpoch || result.AccountEpoch < current.AccountEpoch
+	}
+	staleVersion := result.CredentialVersion < current.CredentialVersion && (result.CredentialVersion > 0 || current.CredentialVersion > 1)
 	return staleVersion || staleEpoch
 }
 
@@ -793,6 +798,7 @@ func (m *Manager) MarkResult(ctx context.Context, result Result) {
 			auth.Failed++
 		}
 		wasTerminalUnauthorized := hasUnauthorizedAuthFailure(auth)
+		wasAccountRestricted := IsAuthAccountRestricted(auth)
 
 		// retainModelCooldown pins a still-live model cooldown against a success
 		// from an execution dispatched before that cooldown was recorded. Such a
@@ -810,7 +816,11 @@ func (m *Manager) MarkResult(ctx context.Context, result Result) {
 		retainAuthCooldown := modelKey == "" && !wasTerminalUnauthorized && result.ExecutionSeq > 0 &&
 			isAuthActiveCooldown(auth, now) && auth.cooldownRecordedSeq > 0 && result.ExecutionSeq <= auth.cooldownRecordedSeq
 
-		if result.Success {
+		if wasAccountRestricted {
+			// Permanent account restriction is terminal for this AccountEpoch; late concurrent
+			// successes or transient errors from earlier in-flight requests must never clear
+			// or overwrite Disabled, Status, or StatusMessage.
+		} else if result.Success {
 			if wasTerminalUnauthorized {
 				if modelKey != "" {
 					state := ensureModelState(auth, modelKey)
@@ -833,6 +843,31 @@ func (m *Manager) MarkResult(ctx context.Context, result Result) {
 				}
 			} else {
 				clearAuthStateOnSuccess(auth, now)
+			}
+		} else if result.Error != nil && result.Error.Code == ErrorCodeAccountRestricted {
+			// Permanent account-level restriction (e.g. WorkBuddy 11140): disable the credential
+			// immediately across all models instead of applying a temporary payment_required cooldown.
+			auth.Disabled = true
+			auth.Status = StatusDisabled
+			auth.Unavailable = true
+			auth.StatusMessage = AccountRestrictedMessage
+			SyncDisabledStatusMetadata(auth)
+			auth.LastError = cloneError(result.Error)
+			auth.NextRetryAfter = time.Time{}
+			auth.NextRefreshAfter = time.Time{}
+			auth.Quota.Exceeded = false
+			auth.Quota.Reason = ErrorCodeAccountRestricted
+			auth.Quota.NextRecoverAt = time.Time{}
+			result.CredentialScope = true
+			if modelKey != "" {
+				state := ensureModelState(auth, modelKey)
+				modelState = state
+				state.Unavailable = true
+				state.Status = StatusDisabled
+				state.StatusMessage = AccountRestrictedMessage
+				state.LastError = cloneError(result.Error)
+				state.NextRetryAfter = time.Time{}
+				state.UpdatedAt = now
 			}
 		} else {
 			if modelKey != "" {
@@ -1702,6 +1737,11 @@ func resultErrorFromError(err error) *Error {
 		resultErr.HTTPStatus = statusCodeFromError(err)
 	}
 	switch {
+	case IsAccountRestrictedError(err):
+		resultErr.Code = ErrorCodeAccountRestricted
+		if resultErr.Message == "" {
+			resultErr.Message = AccountRestrictedMessage
+		}
 	case isExplicitModelNotFoundError(err, ""):
 		if resultErr.Code == "" || resultErr.Code == requestScopedErrorCode {
 			resultErr.Code = "model_not_found"
@@ -2015,6 +2055,9 @@ func retryAfterFromError(err error) *time.Duration {
 func isCredentialScopedError(err error) bool {
 	if err == nil {
 		return false
+	}
+	if IsAccountRestrictedError(err) {
+		return true
 	}
 	type credentialScopedProvider interface {
 		IsCredentialScoped() bool
@@ -2590,7 +2633,21 @@ func isRequestInvalidError(err error) bool {
 }
 
 func applyAuthFailureState(auth *Auth, resultErr *Error, retryAfter *time.Duration, now time.Time, disableCooling bool) {
-	if auth == nil {
+	if auth == nil || IsAuthAccountRestricted(auth) {
+		return
+	}
+	if resultErr != nil && resultErr.Code == ErrorCodeAccountRestricted {
+		auth.Disabled = true
+		auth.Status = StatusDisabled
+		auth.Unavailable = true
+		auth.StatusMessage = AccountRestrictedMessage
+		auth.LastError = cloneError(resultErr)
+		auth.NextRetryAfter = time.Time{}
+		auth.NextRefreshAfter = time.Time{}
+		auth.Quota.Exceeded = false
+		auth.Quota.Reason = ErrorCodeAccountRestricted
+		auth.Quota.NextRecoverAt = time.Time{}
+		auth.UpdatedAt = now
 		return
 	}
 	prevAuthRetryAfter := auth.NextRetryAfter

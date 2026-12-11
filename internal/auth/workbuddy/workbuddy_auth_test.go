@@ -16,9 +16,11 @@ func TestFetchAuthStateUsesGlobalWorkBuddyHeaders(t *testing.T) {
 			t.Fatalf("request = %s %s, want POST %s?platform=CLI", r.Method, r.URL.String(), statePath)
 		}
 		for header, want := range map[string]string{
-			"Origin":              BaseURL,
-			"Referer":             BaseURL + "/",
 			"X-Domain":            DefaultDomain,
+			"X-Product":           "SaaS",
+			"X-IDE-Name":          "CLI",
+			"X-IDE-Type":          "CLI",
+			"X-IDE-Version":       CLIVersion,
 			"X-No-Authorization":  "true",
 			"X-No-Enterprise-Id":  "true",
 			"X-CodeBuddy-Request": "1",
@@ -28,9 +30,12 @@ func TestFetchAuthStateUsesGlobalWorkBuddyHeaders(t *testing.T) {
 				t.Errorf("%s = %q, want %q", header, got, want)
 			}
 		}
+		if got := r.Header.Get("Origin"); got != "" {
+			t.Errorf("Origin = %q, want empty (CLI flow must not impersonate desktop Origin)", got)
+		}
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"code": 0,
-			"data": map[string]any{"state": "state-1", "authUrl": "https://www.workbuddy.ai/authorize?state=state-1"},
+			"data": map[string]any{"state": "state-1", "authUrl": "https://www.codebuddy.ai/login?platform=CLI&state=state-1"},
 		})
 	}))
 	t.Cleanup(server.Close)

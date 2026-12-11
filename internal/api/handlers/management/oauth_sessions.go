@@ -17,7 +17,7 @@ import (
 const (
 	// oauthSessionTTL must cover device-code flows (xAI ~30m, Kimi ~15m).
 	oauthSessionTTL          = 30 * time.Minute
-	oauthCompletedSessionTTL = time.Minute
+	oauthCompletedSessionTTL = 10 * time.Minute
 	maxOAuthStateLength      = 128
 )
 
@@ -172,6 +172,10 @@ func (s *oauthSessionStore) SetError(state, message string) {
 }
 
 func (s *oauthSessionStore) Complete(state string) {
+	s.CompleteWithMetadata(state, nil)
+}
+
+func (s *oauthSessionStore) CompleteWithMetadata(state string, metadata map[string]any) {
 	state = strings.TrimSpace(state)
 	if state == "" {
 		return
@@ -187,7 +191,7 @@ func (s *oauthSessionStore) Complete(state string) {
 		return
 	}
 	session.Status = ""
-	session.Metadata = nil
+	session.Metadata = cloneOAuthSessionMetadata(metadata)
 	session.Completed = true
 	session.ExpiresAt = now.Add(s.completedTTL)
 	s.sessions[state] = session
@@ -311,6 +315,10 @@ func RegisterPluginOAuthSession(state, provider string, metadata map[string]any)
 func SetOAuthSessionError(state, message string) { oauthSessions.SetError(state, message) }
 
 func CompleteOAuthSession(state string) { oauthSessions.Complete(state) }
+
+func CompleteOAuthSessionWithMetadata(state string, metadata map[string]any) {
+	oauthSessions.CompleteWithMetadata(state, metadata)
+}
 
 func CompleteOAuthSessionsByProvider(provider string) int {
 	return oauthSessions.CompleteProvider(provider, oauthSessionSourceBuiltin)

@@ -51,15 +51,33 @@ func ApplyPayloadConfigWithTrackedPaths(cfg *config.Config, model, protocol, fro
 // When headers indicate a Codex client and the target executor is not Codex or Codex WebSocket,
 // it normalizes tool parameter integer types to satisfy client-side integer deserialization (#6237).
 // For Codex and Codex WebSocket targets, integer normalization is skipped (#6244).
+// ApplyPayloadConfigWithRootAndMirror evaluates all payload rule conditions against payload
+// (unchanged from base) while mirroring every applied rule write/deletion onto mirror.
+func ApplyPayloadConfigWithRootAndMirror(cfg *config.Config, model, protocol, root string, payload, mirror, original []byte, requestedModel string, requestPath string) []byte {
+	out, _ := applyPayloadConfigWithMirror(cfg, "", model, protocol, "", root, payload, mirror, original, requestedModel, requestPath, nil)
+	return out
+}
+
 func ApplyPayloadConfigWithTrackedPathsForExecutor(cfg *config.Config, targetExecutor, model, protocol, fromProtocol, root string, payload, original []byte, requestedModel string, requestPath string, headers http.Header, trackedPaths ...string) ([]byte, map[string]bool) {
+	return applyPayloadConfigWithMirror(cfg, targetExecutor, model, protocol, fromProtocol, root, payload, nil, original, requestedModel, requestPath, headers, trackedPaths...)
+}
+
+func applyPayloadConfigWithMirror(cfg *config.Config, targetExecutor, model, protocol, fromProtocol, root string, payload, mirror, original []byte, requestedModel string, requestPath string, headers http.Header, trackedPaths ...string) ([]byte, map[string]bool) {
 	touched := make(map[string]bool)
 	if len(payload) == 0 {
 		return payload, touched
 	}
+	hasMirror := len(mirror) > 0
 	if IsCodexUserAgent(headers) && !isCodexTargetExecutor(targetExecutor) {
 		payload = NormalizeCodexToolIntegerTypes(payload, headers)
+		if hasMirror {
+			mirror = NormalizeCodexToolIntegerTypes(mirror, headers)
+		}
 	}
 	if cfg == nil {
+		if hasMirror {
+			return mirror, touched
+		}
 		return payload, touched
 	}
 	out := payload
@@ -78,6 +96,10 @@ func ApplyPayloadConfigWithTrackedPathsForExecutor(cfg *config.Config, targetExe
 	if shouldStripImageGeneration(cfg.DisableImageGeneration, requestPath) {
 		out = removeToolTypeFromPayloadWithRoot(out, root, "image_generation")
 		out = removeToolChoiceFromPayloadWithRoot(out, root, "image_generation")
+		if hasMirror {
+			mirror = removeToolTypeFromPayloadWithRoot(mirror, root, "image_generation")
+			mirror = removeToolChoiceFromPayloadWithRoot(mirror, root, "image_generation")
+		}
 	}
 
 	rules := cfg.Payload
@@ -115,6 +137,11 @@ func ApplyPayloadConfigWithTrackedPathsForExecutor(cfg *config.Config, targetExe
 							continue
 						}
 						out = updated
+						if hasMirror {
+							if updatedMirror, errMirror := sjson.SetBytes(mirror, resolvedPath, value); errMirror == nil {
+								mirror = updatedMirror
+							}
+						}
 						appliedDefaults[resolvedPath] = struct{}{}
 						markTouched(resolvedPath)
 					}
@@ -147,6 +174,11 @@ func ApplyPayloadConfigWithTrackedPathsForExecutor(cfg *config.Config, targetExe
 							continue
 						}
 						out = updated
+						if hasMirror {
+							if updatedMirror, errMirror := sjson.SetRawBytes(mirror, resolvedPath, rawValue); errMirror == nil {
+								mirror = updatedMirror
+							}
+						}
 						appliedDefaults[resolvedPath] = struct{}{}
 						markTouched(resolvedPath)
 					}
@@ -166,6 +198,9 @@ func ApplyPayloadConfigWithTrackedPathsForExecutor(cfg *config.Config, targetExe
 					for _, resolvedPath := range resolvePayloadRulePaths(out, fullPath) {
 						var applied bool
 						out, applied = setPayloadValueIfDifferentTracked(out, resolvedPath, value)
+						if hasMirror {
+							mirror, _ = setPayloadValueIfDifferentTracked(mirror, resolvedPath, value)
+						}
 						if applied {
 							markTouched(resolvedPath)
 						}
@@ -190,6 +225,9 @@ func ApplyPayloadConfigWithTrackedPathsForExecutor(cfg *config.Config, targetExe
 					for _, resolvedPath := range resolvePayloadRulePaths(out, fullPath) {
 						var applied bool
 						out, applied = setPayloadRawValueIfDifferentTracked(out, resolvedPath, rawValue)
+						if hasMirror {
+							mirror, _ = setPayloadRawValueIfDifferentTracked(mirror, resolvedPath, rawValue)
+						}
 						if applied {
 							markTouched(resolvedPath)
 						}
@@ -215,11 +253,19 @@ func ApplyPayloadConfigWithTrackedPathsForExecutor(cfg *config.Config, targetExe
 							continue
 						}
 						out = updated
+						if hasMirror {
+							if updatedMirror, errMirror := sjson.DeleteBytes(mirror, resolvedPath); errMirror == nil {
+								mirror = updatedMirror
+							}
+						}
 						markTouched(resolvedPath)
 					}
 				}
 			}
 		}
+	}
+	if hasMirror {
+		return mirror, touched
 	}
 	return out, touched
 }

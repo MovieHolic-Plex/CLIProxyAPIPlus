@@ -257,6 +257,7 @@ func (s *PostgresStore) Save(ctx context.Context, auth *cliproxyauth.Auth) (stri
 				syncPrimaryInfoMetadata(auth)
 			}
 			auth.Metadata["disabled"] = auth.Disabled
+			cliproxyauth.SyncDisabledStatusMetadata(auth)
 			if setter, ok := auth.Storage.(interface{ SetMetadata(map[string]any) }); ok {
 				setter.SetMetadata(auth.Metadata)
 			}
@@ -265,6 +266,7 @@ func (s *PostgresStore) Save(ctx context.Context, auth *cliproxyauth.Auth) (stri
 			}
 		case auth.Metadata != nil:
 			auth.Metadata["disabled"] = auth.Disabled
+			cliproxyauth.SyncDisabledStatusMetadata(auth)
 			raw, errMarshal := json.Marshal(auth.Metadata)
 			if errMarshal != nil {
 				return "", fmt.Errorf("postgres store: marshal metadata: %w", errMarshal)
@@ -369,6 +371,7 @@ func (s *PostgresStore) List(ctx context.Context) ([]*cliproxyauth.Auth, error) 
 		if disabled, ok := metadata["disabled"].(bool); ok && disabled {
 			auth.Disabled = true
 			auth.Status = cliproxyauth.StatusDisabled
+			cliproxyauth.RestoreDisabledStatusMessage(auth, metadata)
 		}
 		auths = append(auths, auth)
 	}

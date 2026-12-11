@@ -128,6 +128,7 @@ func (s *FileTokenStore) Save(ctx context.Context, auth *cliproxyauth.Auth) (str
 				cliproxyauth.SyncPrimaryInfoMetadata(auth)
 			}
 			auth.Metadata["disabled"] = auth.Disabled
+			cliproxyauth.SyncDisabledStatusMetadata(auth)
 			if setter, ok := auth.Storage.(metadataSetter); ok {
 				setter.SetMetadata(auth.Metadata)
 			}
@@ -136,6 +137,7 @@ func (s *FileTokenStore) Save(ctx context.Context, auth *cliproxyauth.Auth) (str
 			}
 		case auth.Metadata != nil:
 			auth.Metadata["disabled"] = auth.Disabled
+			cliproxyauth.SyncDisabledStatusMetadata(auth)
 			raw, errMarshal := json.Marshal(auth.Metadata)
 			if errMarshal != nil {
 				return "", fmt.Errorf("auth filestore: marshal metadata failed: %w", errMarshal)
@@ -375,8 +377,12 @@ func (s *FileTokenStore) readAuthFiles(path, baseDir string) ([]*cliproxyauth.Au
 	id := s.idFor(path, baseDir)
 	disabled, _ := metadata["disabled"].(bool)
 	status := cliproxyauth.StatusActive
+	statusMessage := ""
 	if disabled {
 		status = cliproxyauth.StatusDisabled
+		if msg, ok := metadata["status_message"].(string); ok {
+			statusMessage = strings.TrimSpace(msg)
+		}
 	}
 
 	var nextRefreshAfter time.Time
@@ -418,8 +424,9 @@ func (s *FileTokenStore) readAuthFiles(path, baseDir string) ([]*cliproxyauth.Au
 		Label:    s.labelFor(metadata),
 		Prefix:   prefix,
 		ProxyURL: proxyURL,
-		Status:   status,
-		Disabled: disabled,
+		Status:        status,
+		StatusMessage: statusMessage,
+		Disabled:      disabled,
 		Attributes: map[string]string{
 			cliproxyauth.AttributePath:          path,
 			cliproxyauth.AttributeSource:        path,

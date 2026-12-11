@@ -23,21 +23,12 @@ func workBuddyTestAuth() *cliproxyauth.Auth {
 	}}
 }
 
-func TestWorkBuddyExecutorUsesConsolePathThenV2Fallback(t *testing.T) {
+func TestWorkBuddyExecutorUsesOfficialCLIWireHeadersAndV2Path(t *testing.T) {
 	var paths []string
+	var gotHeaders http.Header
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		paths = append(paths, r.URL.Path)
-		if r.URL.Path == workBuddyChatPaths[0] {
-			w.WriteHeader(http.StatusNotFound)
-			_, _ = io.WriteString(w, `{"code":404}`)
-			return
-		}
-		if got := r.Header.Get("Origin"); got != workbuddy.BaseURL {
-			t.Errorf("Origin = %q, want %q", got, workbuddy.BaseURL)
-		}
-		if got := r.Header.Get("X-No-Enterprise-Id"); got != "1" {
-			t.Errorf("X-No-Enterprise-Id = %q, want 1", got)
-		}
+		gotHeaders = r.Header.Clone()
 		body, _ := io.ReadAll(r.Body)
 		var payload struct {
 			Messages []struct {
@@ -52,7 +43,7 @@ func TestWorkBuddyExecutorUsesConsolePathThenV2Fallback(t *testing.T) {
 		}
 		w.Header().Set("Content-Type", "text/event-stream")
 		_, _ = io.WriteString(w, strings.Join([]string{
-			`data: {"id":"chatcmpl-workbuddy","object":"chat.completion.chunk","model":"gpt-5.4","choices":[{"index":0,"delta":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}`,
+			`data: {"id":"chatcmpl-workbuddy","object":"chat.completion.chunk","model":"deepseek-v4.1-flash","choices":[{"index":0,"delta":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}`,
 			`data: [DONE]`, "",
 		}, "\n"))
 	}))
@@ -63,16 +54,167 @@ func TestWorkBuddyExecutorUsesConsolePathThenV2Fallback(t *testing.T) {
 
 	exec := NewWorkBuddyExecutor(&config.Config{})
 	resp, err := exec.Execute(context.Background(), workBuddyTestAuth(), cliproxyexecutor.Request{
-		Model: "gpt-5.4", Payload: []byte(`{"model":"gpt-5.4","messages":[{"role":"user","content":"hi"}]}`),
+		Model: "deepseek-v4.1-flash", Payload: []byte(`{"model":"deepseek-v4.1-flash","messages":[{"role":"user","content":"hi"}]}`),
 	}, cliproxyexecutor.Options{SourceFormat: sdktranslator.FromString("openai")})
 	if err != nil {
 		t.Fatalf("Execute() error = %v", err)
 	}
-	if len(paths) != 2 || paths[0] != workBuddyChatPaths[0] || paths[1] != workBuddyChatPaths[1] {
-		t.Fatalf("paths = %v, want fallback sequence %v", paths, workBuddyChatPaths)
+	if len(paths) != 1 || paths[0] != workBuddyChatPath {
+		t.Fatalf("paths = %v, want [%s]", paths, workBuddyChatPath)
+	}
+	if got := gotHeaders.Get("Authorization"); got != "Bearer token" {
+		t.Errorf("Authorization = %q, want Bearer token", got)
+	}
+	if got := gotHeaders.Get("X-Api-Key"); got != "" {
+		t.Errorf("X-Api-Key = %q, want empty (OAuth Bearer only)", got)
+	}
+	if got := gotHeaders.Get("Accept-Encoding"); got != "" {
+		t.Errorf("Accept-Encoding = %q, want empty", got)
+	}
+	if got := gotHeaders.Get("User-Agent"); got != workbuddy.UserAgent {
+		t.Errorf("User-Agent = %q, want %q", got, workbuddy.UserAgent)
+	}
+	if got := gotHeaders.Get("X-User-Id"); got != "uid" {
+		t.Errorf("X-User-Id = %q, want uid", got)
+	}
+	if got := gotHeaders.Get("X-Domain"); got != workbuddy.DefaultDomain {
+		t.Errorf("X-Domain = %q, want %q", got, workbuddy.DefaultDomain)
+	}
+	for k, want := range workBuddyCapturedCLIHeaders {
+		if got := gotHeaders.Get(k); got != want {
+			t.Errorf("header %s = %q, want %q", k, got, want)
+		}
+	}
+	if gotHeaders.Get("X-Request-Id") == "" || gotHeaders.Get("X-Request-Id") != gotHeaders.Get("X-Conversation-Message-Id") {
+		t.Errorf("X-Request-Id (%q) must equal X-Conversation-Message-Id (%q)", gotHeaders.Get("X-Request-Id"), gotHeaders.Get("X-Conversation-Message-Id"))
+	}
+	if gotHeaders.Get("X-Root-Request-Id") == "" || gotHeaders.Get("X-Root-Request-Id") != gotHeaders.Get("X-Conversation-Request-Id") {
+		t.Errorf("X-Root-Request-Id (%q) must equal X-Conversation-Request-Id (%q)", gotHeaders.Get("X-Root-Request-Id"), gotHeaders.Get("X-Conversation-Request-Id"))
+	}
+	if gotHeaders.Get("X-Trace-Id") == "" || gotHeaders.Get("X-Trace-Id") != gotHeaders.Get("X-B3-Traceid") {
+		t.Errorf("X-Trace-Id (%q) must equal X-B3-Traceid (%q)", gotHeaders.Get("X-Trace-Id"), gotHeaders.Get("X-B3-Traceid"))
+	}
+	wantExactKeys := map[string]bool{
+		"Accept": true, "Authorization": true, "B3": true, "Baggage": true,
+		"Content-Type": true, "Traceparent": true, "User-Agent": true,
+		"X-Agent-Core": true, "X-Agent-Intent": true, "X-Agent-Purpose": true,
+		"X-Agent-Runtime": true, "X-Agent-Type": true, "X-B3-Parentspanid": true,
+		"X-B3-Sampled": true, "X-B3-Spanid": true, "X-B3-Traceid": true,
+		"X-Codebuddy-Request": true, "X-Conversation-Id": true,
+		"X-Conversation-Message-Id": true, "X-Conversation-Request-Id": true,
+		"X-Domain": true, "X-Feature-Module": true, "X-Ide-Name": true, "X-Ide-Type": true,
+		"X-Ide-Version": true, "X-Private-Data": true, "X-Product": true,
+		"X-Request-Id": true, "X-Requested-With": true, "X-Root-Request-Id": true,
+		"X-Stainless-Arch": true, "X-Stainless-Lang": true, "X-Stainless-Os": true,
+		"X-Stainless-Package-Version": true, "X-Stainless-Retry-Count": true,
+		"X-Stainless-Runtime": true, "X-Stainless-Runtime-Version": true,
+		"X-Trace-Id": true, "X-User-Id": true,
+	}
+	transportKeys := map[string]bool{"Content-Length": true, "Connection": true, "Host": true}
+	for k := range gotHeaders {
+		if transportKeys[k] {
+			continue
+		}
+		if !wantExactKeys[k] {
+			t.Errorf("unexpected extra header sent by WorkBuddyExecutor: %s = %q", k, gotHeaders.Get(k))
+		}
+	}
+	for k := range wantExactKeys {
+		if gotHeaders.Get(k) == "" {
+			t.Errorf("missing expected CLI 2.191.0 header: %s", k)
+		}
 	}
 	if !strings.Contains(string(resp.Payload), "ok") {
 		t.Fatalf("response = %s, want content", resp.Payload)
+	}
+}
+
+func TestWorkBuddyExecutorClassifies11140And11128StrictlyByCode(t *testing.T) {
+	tests := []struct {
+		name           string
+		status         int
+		body           string
+		wantRestricted bool
+		wantReqScoped  bool
+		wantStatus     int
+	}{
+		{
+			name:           "11140 account restricted",
+			status:         http.StatusForbidden,
+			body:           `{"code":11140,"msg":"request illegal","displayMsg":"Your account has been restricted due to unusual activity","actions":["SUBMIT_FEEDBACK"]}`,
+			wantRestricted: true,
+			wantReqScoped:  false,
+			wantStatus:     http.StatusForbidden,
+		},
+		{
+			name:           "11128 request shape blocked",
+			status:         http.StatusBadRequest,
+			body:           `{"code":11128,"msg":"Request blocked. Please send it again"}`,
+			wantRestricted: false,
+			wantReqScoped:  true,
+			wantStatus:     http.StatusBadRequest,
+		},
+		{
+			name:           "message text mentioning 11140 with different numeric code is not restricted",
+			status:         http.StatusForbidden,
+			body:           `{"code":11199,"msg":"error 11140 restricted"}`,
+			wantRestricted: false,
+			wantReqScoped:  false,
+			wantStatus:     http.StatusForbidden,
+		},
+		{
+			name:           "message text mentioning 11128 with different numeric code is not request scoped",
+			status:         http.StatusForbidden,
+			body:           `{"code":11199,"msg":"error 11128 blocked"}`,
+			wantRestricted: false,
+			wantReqScoped:  false,
+			wantStatus:     http.StatusForbidden,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(tc.status)
+				_, _ = io.WriteString(w, tc.body)
+			}))
+			t.Cleanup(server.Close)
+			prev := workBuddyBaseURL
+			workBuddyBaseURL = server.URL
+			t.Cleanup(func() { workBuddyBaseURL = prev })
+
+			exec := NewWorkBuddyExecutor(&config.Config{})
+			req := cliproxyexecutor.Request{Model: "deepseek-v4.1-flash", Payload: []byte(`{"model":"deepseek-v4.1-flash","messages":[{"role":"user","content":"hi"}]}`)}
+			opts := cliproxyexecutor.Options{SourceFormat: sdktranslator.FromString("openai")}
+
+			for _, mode := range []string{"Execute", "ExecuteStream"} {
+				var err error
+				if mode == "Execute" {
+					_, err = exec.Execute(context.Background(), workBuddyTestAuth(), req, opts)
+				} else {
+					_, err = exec.ExecuteStream(context.Background(), workBuddyTestAuth(), req, opts)
+				}
+				if err == nil {
+					t.Fatalf("%s() error = nil, want non-nil", mode)
+				}
+				if got := cliproxyauth.IsAccountRestrictedError(err); got != tc.wantRestricted {
+					t.Errorf("%s IsAccountRestrictedError = %v, want %v (err=%v)", mode, got, tc.wantRestricted, err)
+				}
+				type reqScoped interface{ IsRequestScoped() bool }
+				gotScoped := false
+				if rs, ok := err.(reqScoped); ok {
+					gotScoped = rs.IsRequestScoped()
+				}
+				if gotScoped != tc.wantReqScoped {
+					t.Errorf("%s IsRequestScoped = %v, want %v (err=%v)", mode, gotScoped, tc.wantReqScoped, err)
+				}
+				type statusCoder interface{ StatusCode() int }
+				if sc, ok := err.(statusCoder); !ok || sc.StatusCode() != tc.wantStatus {
+					t.Errorf("%s StatusCode = %v, want %d", mode, sc, tc.wantStatus)
+				}
+			}
+		})
 	}
 }
 

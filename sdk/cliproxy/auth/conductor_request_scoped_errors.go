@@ -184,8 +184,17 @@ func extractErrorBody(err error) string {
 // If a rule matches, it returns (action, true).
 // If no rule matches, it returns ("", false).
 func matchRequestScopedErrorAction(auth *Auth, err error, cfg *internalconfig.Config) (string, bool) {
-	if err == nil {
+	if err == nil || IsAccountRestrictedError(err) {
 		return "", false
+	}
+	if auth != nil && strings.EqualFold(strings.TrimSpace(auth.Provider), "workbuddy") {
+		type requestScopedProvider interface {
+			IsRequestScoped() bool
+		}
+		var rsp requestScopedProvider
+		if errors.As(err, &rsp) && rsp != nil && rsp.IsRequestScoped() {
+			return "", false
+		}
 	}
 	rules := extractRequestScopedErrorRules(auth, cfg)
 	if len(rules) == 0 {
