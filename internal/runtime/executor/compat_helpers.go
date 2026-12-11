@@ -307,11 +307,11 @@ func (r *usageReporter) publish(ctx context.Context, detail usage.Detail) {
 	r.reporter.Publish(ctx, detail)
 }
 
-func (r *usageReporter) publishFailure(ctx context.Context) {
+func (r *usageReporter) publishFailure(ctx context.Context, errs ...error) {
 	if r == nil || r.reporter == nil {
 		return
 	}
-	r.reporter.PublishFailure(ctx)
+	r.reporter.PublishFailure(ctx, errs...)
 }
 
 func (r *usageReporter) trackFailure(ctx context.Context, errPtr *error) {

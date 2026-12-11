@@ -15,6 +15,7 @@ import (
 type TokenStorage struct {
 	AccessToken      string         `json:"access_token"`
 	RefreshToken     string         `json:"refresh_token"`
+	ExpiresIn        int64          `json:"-"`
 	ExpiresAt        int64          `json:"expires_at"`
 	RefreshExpiresIn int64          `json:"refresh_expires_in,omitempty"`
 	TokenType        string         `json:"token_type,omitempty"`
@@ -33,13 +34,16 @@ func (s *TokenStorage) SetMetadata(metadata map[string]any) {
 	s.Metadata = metadata
 }
 
-// SaveTokenToFile writes the WorkBuddy credential as a standalone auth file.
+// SaveTokenToFile writes the regional WorkBuddy/CodeBuddy credential as a standalone auth file.
 func (s *TokenStorage) SaveTokenToFile(authFilePath string) error {
 	misc.LogSavingCredentials(authFilePath)
-	s.Type = "workbuddy"
-	s.Realm = "global"
+	region := RegionByProvider(s.Type)
+	s.Type = region.Provider
+	if s.Realm == "" {
+		s.Realm = region.Realm
+	}
 	if s.Domain == "" {
-		s.Domain = DefaultDomain
+		s.Domain = region.DefaultDomain
 	}
 	if err := os.MkdirAll(filepath.Dir(authFilePath), 0o700); err != nil {
 		return fmt.Errorf("workbuddy: create credential directory: %w", err)

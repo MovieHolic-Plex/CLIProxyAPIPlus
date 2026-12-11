@@ -251,6 +251,7 @@ func (s *Server) registerManagementRoutes() {
 		mgmt.GET("/zcode-auth-url", s.mgmt.RequestZcodeToken)
 		mgmt.GET("/devin-auth-url", s.mgmt.RequestDevinToken)
 		mgmt.GET("/workbuddy-auth-url", s.mgmt.RequestWorkBuddyToken)
+		mgmt.GET("/codebuddy-auth-url", s.mgmt.RequestCodeBuddyToken)
 		mgmt.GET("/mimocode-auth-url", s.mgmt.RequestMimocodeToken)
 		mgmt.POST("/mimocode-auth-callback", s.mgmt.PostMimocodeAuthCallback)
 		mgmt.POST("/gitlab-pat", s.mgmt.RequestGitLabPATToken)

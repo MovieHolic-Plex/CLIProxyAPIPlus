@@ -44,20 +44,69 @@ const (
 	codeSuccess      = 0
 )
 
-// WorkBuddyAuth drives the WorkBuddy OAuth device authorization flow and token refresh.
+// WorkBuddyAuth drives the WorkBuddy/CodeBuddy OAuth device authorization flow and token refresh.
 type WorkBuddyAuth struct {
 	httpClient *http.Client
 	cfg        *config.Config
 	baseURL    string
+	region     RegionConfig
 }
 
-// NewWorkBuddyAuth constructs a WorkBuddy auth client.
+// NewWorkBuddyAuth constructs a global WorkBuddy auth client.
 func NewWorkBuddyAuth(cfg *config.Config) *WorkBuddyAuth {
+	return NewWorkBuddyAuthWithRegion(cfg, GlobalRegion)
+}
+
+// NewWorkBuddyAuthWithRegion constructs an auth client configured for a specific region (Global or CN).
+func NewWorkBuddyAuthWithRegion(cfg *config.Config, region RegionConfig) *WorkBuddyAuth {
+	resolved := normalizeRegion(region)
 	httpClient := &http.Client{Timeout: 30 * time.Second}
 	if cfg != nil {
 		httpClient = util.SetProxy(&cfg.SDKConfig, httpClient)
 	}
-	return &WorkBuddyAuth{httpClient: httpClient, cfg: cfg, baseURL: BaseURL}
+	return &WorkBuddyAuth{
+		httpClient: httpClient,
+		cfg:        cfg,
+		baseURL:    resolved.BaseURL,
+		region:     resolved,
+	}
+}
+
+// NewWorkBuddyAuthWithClient constructs a region auth client with custom HTTP client and base URL (used by adapters/tests).
+func NewWorkBuddyAuthWithClient(cfg *config.Config, httpClient *http.Client, baseURL string, region RegionConfig) *WorkBuddyAuth {
+	resolved := normalizeRegion(region)
+	if httpClient == nil {
+		httpClient = &http.Client{Timeout: 30 * time.Second}
+		if cfg != nil {
+			httpClient = util.SetProxy(&cfg.SDKConfig, httpClient)
+		}
+	}
+	if strings.TrimSpace(baseURL) == "" {
+		baseURL = resolved.BaseURL
+	}
+	return &WorkBuddyAuth{
+		httpClient: httpClient,
+		cfg:        cfg,
+		baseURL:    strings.TrimRight(baseURL, "/"),
+		region:     resolved,
+	}
+}
+
+func (a *WorkBuddyAuth) effectiveRegion() RegionConfig {
+	if a == nil {
+		return GlobalRegion
+	}
+	if a.region.Provider != "" && a.region.Realm != "" && a.region.BaseURL != "" && a.region.DefaultDomain != "" && a.region.CLIVersion != "" && a.region.UserAgent != "" && a.region.AuthUserAgent != "" {
+		return a.region
+	}
+	return normalizeRegion(a.region)
+}
+
+func (a *WorkBuddyAuth) effectiveBaseURL() string {
+	if strings.TrimSpace(a.baseURL) != "" {
+		return strings.TrimRight(a.baseURL, "/")
+	}
+	return a.effectiveRegion().BaseURL
 }
 
 // AuthState holds the state and auth URL returned by the auth state API.
@@ -75,10 +124,11 @@ type AccountIdentity struct {
 
 // FetchAuthState calls POST /v2/plugin/auth/state?platform=CLI to get the state and login URL.
 func (a *WorkBuddyAuth) FetchAuthState(ctx context.Context) (*AuthState, error) {
-	stateURL := fmt.Sprintf("%s%s?platform=CLI", a.baseURL, statePath)
+	region := a.effectiveRegion()
+	stateURL := fmt.Sprintf("%s%s?platform=CLI", a.effectiveBaseURL(), statePath)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, stateURL, bytes.NewReader([]byte("{}")))
 	if err != nil {
-		return nil, fmt.Errorf("workbuddy: failed to create auth state request: %w", err)
+		return nil, fmt.Errorf("%s: failed to create auth state request: %w", region.Provider, err)
 	}
 	a.applyClientHeaders(req)
 	req.Header.Set("Content-Type", "application/json")
@@ -88,20 +138,20 @@ func (a *WorkBuddyAuth) FetchAuthState(ctx context.Context) (*AuthState, error) 
 
 	resp, err := a.httpClient.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("workbuddy: auth state request failed: %w", err)
+		return nil, fmt.Errorf("%s: auth state request failed: %w", region.Provider, err)
 	}
 	defer func() {
 		if errClose := resp.Body.Close(); errClose != nil {
-			log.Errorf("workbuddy auth state: close body error: %v", errClose)
+			log.Errorf("%s auth state: close body error: %v", region.Provider, errClose)
 		}
 	}()
 
 	bodyBytes, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return nil, fmt.Errorf("workbuddy: failed to read auth state response: %w", err)
+		return nil, fmt.Errorf("%s: failed to read auth state response: %w", region.Provider, err)
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("workbuddy: auth state request returned status %d: %s", resp.StatusCode, string(bodyBytes))
+		return nil, fmt.Errorf("%s: auth state request returned status %d: %s", region.Provider, resp.StatusCode, string(bodyBytes))
 	}
 
 	var result struct {
@@ -113,13 +163,13 @@ func (a *WorkBuddyAuth) FetchAuthState(ctx context.Context) (*AuthState, error) 
 		} `json:"data"`
 	}
 	if err = json.Unmarshal(bodyBytes, &result); err != nil {
-		return nil, fmt.Errorf("workbuddy: failed to parse auth state response: %w", err)
+		return nil, fmt.Errorf("%s: failed to parse auth state response: %w", region.Provider, err)
 	}
 	if result.Code != codeSuccess {
-		return nil, fmt.Errorf("workbuddy: auth state request failed with code %d: %s", result.Code, result.Msg)
+		return nil, fmt.Errorf("%s: auth state request failed with code %d: %s", region.Provider, result.Code, result.Msg)
 	}
 	if result.Data == nil || result.Data.State == "" || result.Data.AuthURL == "" {
-		return nil, fmt.Errorf("workbuddy: auth state response missing state or authUrl")
+		return nil, fmt.Errorf("%s: auth state response missing state or authUrl", region.Provider)
 	}
 	return &AuthState{State: result.Data.State, AuthURL: result.Data.AuthURL}, nil
 }
@@ -139,8 +189,9 @@ type pollResponse struct {
 
 // PollForToken polls until the user completes browser authorization.
 func (a *WorkBuddyAuth) PollForToken(ctx context.Context, state string) (*TokenStorage, error) {
+	region := a.effectiveRegion()
 	deadline := time.Now().Add(maxPollDuration)
-	pollURL := fmt.Sprintf("%s%s?state=%s", a.baseURL, tokenPath, url.QueryEscape(state))
+	pollURL := fmt.Sprintf("%s%s?state=%s", a.effectiveBaseURL(), tokenPath, url.QueryEscape(state))
 
 	for time.Now().Before(deadline) {
 		select {
@@ -159,18 +210,18 @@ func (a *WorkBuddyAuth) PollForToken(ctx context.Context, state string) (*TokenS
 
 		resp, err := a.httpClient.Do(req)
 		if err != nil {
-			log.Debugf("workbuddy poll: request error: %v", err)
+			log.Debugf("%s poll: request error: %v", region.Provider, err)
 			continue
 		}
 		body, errRead := io.ReadAll(resp.Body)
 		statusCode := resp.StatusCode
 		_ = resp.Body.Close()
 		if errRead != nil {
-			log.Debugf("workbuddy poll: read error: %v", errRead)
+			log.Debugf("%s poll: read error: %v", region.Provider, errRead)
 			continue
 		}
 		if statusCode != http.StatusOK {
-			log.Debugf("workbuddy poll: unexpected status %d", statusCode)
+			log.Debugf("%s poll: unexpected status %d", region.Provider, statusCode)
 			continue
 		}
 
@@ -187,11 +238,12 @@ func (a *WorkBuddyAuth) PollForToken(ctx context.Context, state string) (*TokenS
 			return &TokenStorage{
 				AccessToken:  result.Data.AccessToken,
 				RefreshToken: result.Data.RefreshToken,
+				ExpiresIn:    result.Data.ExpiresIn,
 				ExpiresAt:    time.Now().Add(time.Duration(result.Data.ExpiresIn) * time.Second).Unix(),
 				TokenType:    result.Data.TokenType,
-				Domain:       valueOrDefault(result.Data.Domain, DefaultDomain),
-				Realm:        "global",
-				Type:         "workbuddy",
+				Domain:       valueOrDefault(result.Data.Domain, region.DefaultDomain),
+				Realm:        region.Realm,
+				Type:         region.Provider,
 			}, nil
 		case codeLoginPending:
 			// Continue polling until authorization completes or the deadline is reached.
@@ -204,7 +256,8 @@ func (a *WorkBuddyAuth) PollForToken(ctx context.Context, state string) (*TokenS
 
 // FetchAccountIdentity resolves the account identity after token acquisition.
 func (a *WorkBuddyAuth) FetchAccountIdentity(ctx context.Context, state, accessToken string) (*AccountIdentity, error) {
-	accountURL := fmt.Sprintf("%s%s?state=%s", a.baseURL, accountPath, url.QueryEscape(state))
+	region := a.effectiveRegion()
+	accountURL := fmt.Sprintf("%s%s?state=%s", a.effectiveBaseURL(), accountPath, url.QueryEscape(state))
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, accountURL, nil)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrAccountLookup, err)
@@ -218,7 +271,7 @@ func (a *WorkBuddyAuth) FetchAccountIdentity(ctx context.Context, state, accessT
 	}
 	defer func() {
 		if errClose := resp.Body.Close(); errClose != nil {
-			log.Errorf("workbuddy account: close body error: %v", errClose)
+			log.Errorf("%s account: close body error: %v", region.Provider, errClose)
 		}
 	}()
 
@@ -249,13 +302,14 @@ func (a *WorkBuddyAuth) FetchAccountIdentity(ctx context.Context, state, accessT
 
 // RefreshToken exchanges a refresh token for a new access token.
 func (a *WorkBuddyAuth) RefreshToken(ctx context.Context, accessToken, refreshToken, userID, domain string) (*TokenStorage, error) {
+	region := a.effectiveRegion()
 	if domain == "" {
-		domain = DefaultDomain
+		domain = region.DefaultDomain
 	}
-	refreshURL := fmt.Sprintf("%s%s", a.baseURL, refreshPath)
+	refreshURL := fmt.Sprintf("%s%s", a.effectiveBaseURL(), refreshPath)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, refreshURL, bytes.NewReader([]byte("{}")))
 	if err != nil {
-		return nil, fmt.Errorf("workbuddy: failed to create refresh request: %w", err)
+		return nil, fmt.Errorf("%s: failed to create refresh request: %w", region.Provider, err)
 	}
 	a.applyClientHeaders(req)
 	req.Header.Del("X-No-Authorization")
@@ -272,23 +326,26 @@ func (a *WorkBuddyAuth) RefreshToken(ctx context.Context, accessToken, refreshTo
 
 	resp, err := a.httpClient.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("workbuddy: refresh request failed: %w", err)
+		return nil, fmt.Errorf("%s: refresh request failed: %w", region.Provider, err)
 	}
 	defer func() {
 		if errClose := resp.Body.Close(); errClose != nil {
-			log.Errorf("workbuddy refresh: close body error: %v", errClose)
+			log.Errorf("%s refresh: close body error: %v", region.Provider, errClose)
 		}
 	}()
 
 	bodyBytes, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return nil, fmt.Errorf("workbuddy: failed to read refresh response: %w", err)
+		return nil, fmt.Errorf("%s: failed to read refresh response: %w", region.Provider, err)
+	}
+	if isWorkBuddyRefreshRestrictedCode(bodyBytes) {
+		return nil, accountRestrictedRefreshError{provider: region.Provider}
 	}
 	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
-		return nil, fmt.Errorf("workbuddy: refresh token rejected (status %d)", resp.StatusCode)
+		return nil, fmt.Errorf("%s: refresh token rejected (status %d)", region.Provider, resp.StatusCode)
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("workbuddy: refresh failed with status %d: %s", resp.StatusCode, string(bodyBytes))
+		return nil, fmt.Errorf("%s: refresh failed with status %d: %s", region.Provider, resp.StatusCode, string(bodyBytes))
 	}
 
 	var result struct {
@@ -304,13 +361,13 @@ func (a *WorkBuddyAuth) RefreshToken(ctx context.Context, accessToken, refreshTo
 		} `json:"data"`
 	}
 	if err = json.Unmarshal(bodyBytes, &result); err != nil {
-		return nil, fmt.Errorf("workbuddy: failed to parse refresh response: %w", err)
+		return nil, fmt.Errorf("%s: failed to parse refresh response: %w", region.Provider, err)
 	}
 	if result.Code != codeSuccess {
-		return nil, fmt.Errorf("workbuddy: refresh failed with code %d: %s", result.Code, result.Msg)
+		return nil, fmt.Errorf("%s: refresh failed with code %d: %s", region.Provider, result.Code, result.Msg)
 	}
 	if result.Data == nil {
-		return nil, fmt.Errorf("workbuddy: empty data in refresh response")
+		return nil, fmt.Errorf("%s: empty data in refresh response", region.Provider)
 	}
 
 	newUserID := userID
@@ -320,13 +377,14 @@ func (a *WorkBuddyAuth) RefreshToken(ctx context.Context, accessToken, refreshTo
 	return &TokenStorage{
 		AccessToken:      result.Data.AccessToken,
 		RefreshToken:     result.Data.RefreshToken,
+		ExpiresIn:        result.Data.ExpiresIn,
 		ExpiresAt:        time.Now().Add(time.Duration(result.Data.ExpiresIn) * time.Second).Unix(),
 		RefreshExpiresIn: result.Data.RefreshExpiresIn,
 		TokenType:        result.Data.TokenType,
 		Domain:           valueOrDefault(result.Data.Domain, domain),
-		Realm:            "global",
+		Realm:            region.Realm,
 		UserID:           newUserID,
-		Type:             "workbuddy",
+		Type:             region.Provider,
 	}, nil
 }
 
@@ -352,23 +410,24 @@ func (a *WorkBuddyAuth) DecodeUserID(accessToken string) (string, error) {
 	return claims.Sub, nil
 }
 
-// applyClientHeaders sets the official CLI header family shared by global auth requests.
+// applyClientHeaders sets the official CLI header family shared by regional auth requests.
 func (a *WorkBuddyAuth) applyClientHeaders(req *http.Request) {
 	if req == nil {
 		return
 	}
+	region := a.effectiveRegion()
 	req.Header.Set("Accept", "application/json, text/plain, */*")
 	req.Header.Set("X-Requested-With", "XMLHttpRequest")
 	req.Header.Set("X-CodeBuddy-Request", "1")
 	req.Header.Set("X-Product", "SaaS")
 	req.Header.Set("X-IDE-Name", "CLI")
 	req.Header.Set("X-IDE-Type", "CLI")
-	req.Header.Set("X-IDE-Version", CLIVersion)
+	req.Header.Set("X-IDE-Version", region.CLIVersion)
 	req.Header.Set("X-No-Enterprise-Id", "true")
 	req.Header.Set("X-No-Department-Info", "true")
 	req.Header.Set("X-No-Tenant-Id", "true")
-	req.Header.Set("X-Domain", DefaultDomain)
-	req.Header.Set("User-Agent", AuthUserAgent)
+	req.Header.Set("X-Domain", region.DefaultDomain)
+	req.Header.Set("User-Agent", region.AuthUserAgent)
 }
 
 func valueOrDefault(value, fallback string) string {
@@ -376,4 +435,49 @@ func valueOrDefault(value, fallback string) string {
 		return fallback
 	}
 	return value
+}
+
+const codeAccountRestricted = 11140
+
+type accountRestrictedRefreshError struct {
+	provider string
+}
+
+func (e accountRestrictedRefreshError) Error() string {
+	return fmt.Sprintf(`{"code":%d,"error_code":"workbuddy_account_restricted","message":"restricted, appeal via SUBMIT_FEEDBACK","actions":["SUBMIT_FEEDBACK"]}`, codeAccountRestricted)
+}
+func (accountRestrictedRefreshError) StatusCode() int           { return http.StatusForbidden }
+func (accountRestrictedRefreshError) IsAccountRestricted() bool { return true }
+
+func isWorkBuddyRefreshRestrictedCode(body []byte) bool {
+	if len(body) == 0 {
+		return false
+	}
+	var envelope struct {
+		Code  json.RawMessage `json:"code"`
+		Error *struct {
+			Code json.RawMessage `json:"code"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(body, &envelope); err != nil {
+		return false
+	}
+	check := func(raw json.RawMessage) bool {
+		if len(raw) == 0 {
+			return false
+		}
+		var n int
+		if err := json.Unmarshal(raw, &n); err == nil {
+			return n == codeAccountRestricted
+		}
+		var s string
+		if err := json.Unmarshal(raw, &s); err == nil {
+			return strings.TrimSpace(s) == "11140"
+		}
+		return false
+	}
+	if check(envelope.Code) {
+		return true
+	}
+	return envelope.Error != nil && check(envelope.Error.Code)
 }

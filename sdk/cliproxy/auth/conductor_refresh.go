@@ -715,6 +715,33 @@ func (m *Manager) refreshAuthForRequestAtEpoch(ctx context.Context, id, failedAc
 		return nil, errors.New("auth registration changed before refresh")
 	}
 	if IsAuthAccountRestricted(auth) {
+		// If an earlier restriction failed to persist to disk, retry local persistence
+		// without contacting upstream, and unschedule once persisted.
+		releaseMutation := m.lockAuthMutation(id)
+		m.mu.Lock()
+		var errPersist error
+		if current := m.auths[id]; current != nil && IsAuthAccountRestricted(current) && !current.NextRefreshAfter.IsZero() {
+			now := time.Now()
+			current.Generation++
+			current.UpdatedAt = now
+			errPersist = m.persistLocked(context.WithoutCancel(ctx), current)
+			if errPersist == nil {
+				current.NextRefreshAfter = time.Time{}
+			} else {
+				current.NextRefreshAfter = now.Add(refreshFailureBackoff)
+			}
+			m.auths[id] = current
+			if m.scheduler != nil {
+				m.scheduler.upsertAuth(current.Clone())
+			}
+		}
+		m.mu.Unlock()
+		releaseMutation()
+		if errPersist == nil {
+			m.queueRefreshUnschedule(id)
+		} else {
+			m.queueRefreshReschedule(id)
+		}
 		return nil, &Error{
 			Code:       ErrorCodeAccountRestricted,
 			Message:    AccountRestrictedMessage,
@@ -755,6 +782,63 @@ func (m *Manager) refreshAuthForRequestAtEpoch(ctx context.Context, id, failedAc
 		return nil, err
 	}
 	log.Debugf("refreshed %s, %s, %v", auth.Provider, auth.ID, err)
+	if err != nil && IsAccountRestrictedError(err) {
+		releaseMutation := m.lockAuthMutation(id)
+		m.mu.Lock()
+		current := m.auths[id]
+		if current == nil {
+			m.mu.Unlock()
+			releaseMutation()
+			return nil, err
+		}
+		if base != nil && (current.RegistrationEpoch != base.RegistrationEpoch ||
+			current.AccountEpoch != base.AccountEpoch ||
+			current.CredentialVersion != base.CredentialVersion ||
+			CredentialsChanged(base, current)) {
+			m.mu.Unlock()
+			releaseMutation()
+			return nil, err
+		}
+		if IsAuthAccountRestricted(current) && current.NextRefreshAfter.IsZero() {
+			m.mu.Unlock()
+			releaseMutation()
+			m.queueRefreshUnschedule(id)
+			return nil, err
+		}
+		current.Generation++
+		current.UpdatedAt = now
+		current.Disabled = true
+		current.Status = StatusDisabled
+		current.Unavailable = true
+		current.StatusMessage = AccountRestrictedMessage
+		SyncDisabledStatusMetadata(current)
+		current.LastError = resultErrorFromError(err)
+		current.NextRetryAfter = time.Time{}
+		current.NextRefreshAfter = time.Time{}
+		current.RefreshFailures = 0
+		current.Quota.Exceeded = false
+		current.Quota.Reason = ErrorCodeAccountRestricted
+		current.Quota.NextRecoverAt = time.Time{}
+		errPersist := m.persistLocked(context.WithoutCancel(ctx), current)
+		if errPersist != nil {
+			// Keep the restricted credential disabled in memory and scheduler immediately,
+			// and reschedule a local persist retry (zero upstream calls) until saved.
+			current.NextRefreshAfter = now.Add(refreshFailureBackoff)
+			log.WithFields(log.Fields{"auth_id": current.ID, "credential": current.ID, "provider": current.Provider}).Warnf("persist restricted auth %s (%s) failed: %v", current.Provider, current.ID, errPersist)
+		}
+		m.auths[id] = current
+		if m.scheduler != nil {
+			m.scheduler.upsertAuth(current.Clone())
+		}
+		m.mu.Unlock()
+		releaseMutation()
+		if errPersist != nil {
+			m.queueRefreshReschedule(id)
+			return nil, fmt.Errorf("persist restricted auth %s: %w: %w", id, errPersist, err)
+		}
+		m.queueRefreshUnschedule(id)
+		return nil, err
+	}
 	if err != nil {
 		unauthorized := isUnauthorizedError(err)
 		invalidGrant := isInvalidGrantError(err)

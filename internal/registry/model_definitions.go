@@ -287,133 +287,64 @@ func GetWorkBuddyModels() []*ModelInfo {
 	return models
 }
 
-// GetCodeBuddyModels returns the available models for CodeBuddy (Tencent).
-// These models are served through the copilot.tencent.com API.
+// GetCodeBuddyModels returns the static fallback catalog for CodeBuddy CN accounts
+// (aligned with official @tencent-ai/codebuddy-code 2.191.0 product.internal.json).
 func GetCodeBuddyModels() []*ModelInfo {
-	now := int64(1748044800) // 2025-05-24
-	return []*ModelInfo{
-		{
-			ID:                  "auto",
-			Object:              "model",
-			Created:             now,
-			OwnedBy:             "tencent",
-			Type:                "codebuddy",
-			DisplayName:         "Auto",
-			Description:         "Automatic model selection via CodeBuddy",
-			ContextLength:       128000,
-			MaxCompletionTokens: 32768,
-			SupportedEndpoints:  []string{"/chat/completions"},
-		},
-		{
-			ID:                  "glm-5v-turbo",
-			Object:              "model",
-			Created:             now,
-			OwnedBy:             "tencent",
-			Type:                "codebuddy",
-			DisplayName:         "GLM-5v Turbo",
-			Description:         "GLM-5v Turbo via CodeBuddy",
-			ContextLength:       200000,
-			MaxCompletionTokens: 32768,
-			SupportedEndpoints:  []string{"/chat/completions"},
-		},
-		{
-			ID:                  "glm-5.1",
-			Object:              "model",
-			Created:             now,
-			OwnedBy:             "tencent",
-			Type:                "codebuddy",
-			DisplayName:         "GLM-5.1",
-			Description:         "GLM-5.1 via CodeBuddy",
-			ContextLength:       200000,
-			MaxCompletionTokens: 32768,
-			SupportedEndpoints:  []string{"/chat/completions"},
-		},
-		{
-			ID:                  "glm-5.0-turbo",
-			Object:              "model",
-			Created:             now,
-			OwnedBy:             "tencent",
-			Type:                "codebuddy",
-			DisplayName:         "GLM-5.0 Turbo",
-			Description:         "GLM-5.0 Turbo via CodeBuddy",
-			ContextLength:       200000,
-			MaxCompletionTokens: 32768,
-			SupportedEndpoints:  []string{"/chat/completions"},
-		},
-		{
-			ID:                  "glm-5.0",
-			Object:              "model",
-			Created:             now,
-			OwnedBy:             "tencent",
-			Type:                "codebuddy",
-			DisplayName:         "GLM-5.0",
-			Description:         "GLM-5.0 via CodeBuddy",
-			ContextLength:       200000,
-			MaxCompletionTokens: 32768,
-			SupportedEndpoints:  []string{"/chat/completions"},
-		},
-		{
-			ID:                  "glm-4.7",
-			Object:              "model",
-			Created:             now,
-			OwnedBy:             "tencent",
-			Type:                "codebuddy",
-			DisplayName:         "GLM-4.7",
-			Description:         "GLM-4.7 via CodeBuddy",
-			ContextLength:       200000,
-			MaxCompletionTokens: 32768,
-			SupportedEndpoints:  []string{"/chat/completions"},
-		},
-		{
-			ID:                  "minimax-m2.7",
-			Object:              "model",
-			Created:             now,
-			OwnedBy:             "tencent",
-			Type:                "codebuddy",
-			DisplayName:         "MiniMax M2.7",
-			Description:         "MiniMax M2.7 via CodeBuddy",
-			ContextLength:       200000,
-			MaxCompletionTokens: 32768,
-			SupportedEndpoints:  []string{"/chat/completions"},
-		},
-		{
-			ID:                  "kimi-k2.5",
-			Object:              "model",
-			Created:             now,
-			OwnedBy:             "tencent",
-			Type:                "codebuddy",
-			DisplayName:         "Kimi K2.5",
-			Description:         "Kimi K2.5 via CodeBuddy",
-			ContextLength:       256000,
-			MaxCompletionTokens: 32768,
-			SupportedEndpoints:  []string{"/chat/completions"},
-		},
-		{
-			ID:                  "kimi-k2-thinking",
-			Object:              "model",
-			Created:             now,
-			OwnedBy:             "tencent",
-			Type:                "codebuddy",
-			DisplayName:         "Kimi K2 Thinking",
-			Description:         "Kimi K2 Thinking via CodeBuddy",
-			ContextLength:       256000,
-			MaxCompletionTokens: 32768,
-			Thinking:            &ThinkingSupport{ZeroAllowed: true},
-			SupportedEndpoints:  []string{"/chat/completions"},
-		},
-		{
-			ID:                  "deepseek-v3-2-volc",
-			Object:              "model",
-			Created:             now,
-			OwnedBy:             "tencent",
-			Type:                "codebuddy",
-			DisplayName:         "DeepSeek V3.2 (Volc)",
-			Description:         "DeepSeek V3.2 via CodeBuddy",
-			ContextLength:       128000,
-			MaxCompletionTokens: 32768,
-			SupportedEndpoints:  []string{"/chat/completions"},
-		},
+	now := int64(1796947200) // 2026-12-11
+	specs := []struct {
+		id        string
+		name      string
+		context   int
+		maxOutput int
+		thinking  *ThinkingSupport
+	}{
+		{id: "hy4-preview", name: "Hy4 preview", context: 1000000, maxOutput: 64000, thinking: &ThinkingSupport{Levels: []string{"high"}, DefaultEffort: "high", ZeroAllowed: true}},
+		{id: "hy3", name: "Hy3", context: 192000, maxOutput: 64000, thinking: &ThinkingSupport{DefaultEffort: "high", ZeroAllowed: true}},
+		{id: "hy3-x", name: "Hy3", context: 192000, maxOutput: 64000, thinking: &ThinkingSupport{DefaultEffort: "high", ZeroAllowed: true}},
+		{id: "deepseek-v4.1-flash", name: "Deepseek-V4.1-Flash", context: 1000000, maxOutput: 128000},
+		{id: "deepseek-v4-pro", name: "Deepseek-V4-Pro", context: 1000000, maxOutput: 128000},
+		{id: "deepseek-v4-flash", name: "Deepseek-V4-Flash", context: 1000000, maxOutput: 50000},
+		{id: "deepseek-v3-2-volc", name: "DeepSeek-V3.2", context: 96000, maxOutput: 32000},
+		{id: "glm-5.3", name: "GLM-5.3", context: 1000000, maxOutput: 64000},
+		{id: "glm-5.3-flash", name: "GLM-5.3-Flash", context: 1000000, maxOutput: 131072},
+		{id: "glm-5.3-flashx", name: "GLM-5.3-FlashX", context: 1000000, maxOutput: 131072},
+		{id: "glm-5.2", name: "GLM-5.2", context: 1000000, maxOutput: 64000},
+		{id: "glm-5.1", name: "GLM-5.1", context: 200000, maxOutput: 48000},
+		{id: "glm-5v-turbo", name: "GLM-5v-Turbo", context: 200000, maxOutput: 64000},
+		{id: "glm-5.0-turbo", name: "GLM-5.0-Turbo", context: 200000, maxOutput: 48000},
+		{id: "glm-5.0", name: "GLM-5.0", context: 200000, maxOutput: 48000},
+		{id: "glm-4.7", name: "GLM-4.7", context: 200000, maxOutput: 48000},
+		{id: "minimax-m3-pay", name: "MiniMax-M3", context: 512000, maxOutput: 128000},
+		{id: "minimax-m2.7", name: "MiniMax-M2.7", context: 200000, maxOutput: 48000},
+		{id: "minimax-m2.5", name: "MiniMax-M2.5", context: 200000, maxOutput: 48000},
+		{id: "kimi-k3-2", name: "Kimi-K3", context: 1000000, maxOutput: 32000},
+		{id: "kimi-k2.8-preview", name: "Kimi-K2.8-Preview", context: 1000000, maxOutput: 64000},
+		{id: "kimi-k2.7", name: "Kimi-K2.7-Code", context: 256000, maxOutput: 32000},
+		{id: "kimi-k2.6", name: "Kimi-K2.6", context: 256000, maxOutput: 32000},
+		{id: "kimi-k2.5", name: "Kimi-K2.5", context: 164000, maxOutput: 32000},
+		{id: "kimi-k2-thinking", name: "Kimi-K2-Thinking", context: 164000, maxOutput: 32000, thinking: &ThinkingSupport{ZeroAllowed: true}},
+		{id: "hy4-preview-x", name: "Hy4 preview", context: 1000000, maxOutput: 64000, thinking: &ThinkingSupport{Levels: []string{"high"}, DefaultEffort: "high", ZeroAllowed: true}},
+		{id: "hunyuan-chat", name: "Hunyuan-Turbos", context: 200000, maxOutput: 8192},
+		{id: "default", name: "Default", context: 200000, maxOutput: 24000},
 	}
+	models := make([]*ModelInfo, 0, len(specs))
+	for _, spec := range specs {
+		models = append(models, &ModelInfo{
+			ID:                  spec.id,
+			Object:              "model",
+			Created:             now,
+			OwnedBy:             "codebuddy",
+			Type:                "codebuddy",
+			DisplayName:         spec.name,
+			Name:                spec.id,
+			Description:         spec.name + " via CodeBuddy CN",
+			ContextLength:       spec.context,
+			MaxCompletionTokens: spec.maxOutput,
+			Thinking:            spec.thinking,
+			SupportedEndpoints:  []string{"/chat/completions"},
+		})
+	}
+	return models
 }
 
 // WithCodexBuiltins injects hard-coded Codex-only model definitions that should
@@ -893,7 +824,6 @@ func LookupStaticModelInfo(modelID string) *ModelInfo {
 		GetKiroModels(),
 		GetKiloModels(),
 		GetAmazonQModels(),
-		GetCodeBuddyModels(),
 		GetCursorModels(),
 		data.XAI,
 		data.Mistral,
@@ -901,6 +831,7 @@ func LookupStaticModelInfo(modelID string) *ModelInfo {
 		staticDevinModels,
 		GetDevinModels(),
 		data.Meta,
+		GetCodeBuddyModels(),
 	}
 	for _, models := range allModels {
 		for _, m := range models {

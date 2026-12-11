@@ -2076,48 +2076,68 @@ func (h *Handler) RequestZcodeToken(c *gin.Context) {
 }
 
 // RequestWorkBuddyToken implements GET /v0/management/workbuddy-auth-url.
-// It starts the WorkBuddy device authorization flow (FetchAuthState →
+// It starts the WorkBuddy global device authorization flow (FetchAuthState →
 // PollForToken) and persists the resulting auth file in the background.
 func (h *Handler) RequestWorkBuddyToken(c *gin.Context) {
+	h.requestWorkBuddyRegionToken(c, workbuddyauth.GlobalRegion)
+}
+
+// RequestCodeBuddyToken implements GET /v0/management/codebuddy-auth-url.
+// It starts the CodeBuddy CN device authorization flow reusing the global implementation
+// parameterized with workbuddyauth.CNRegion.
+func (h *Handler) RequestCodeBuddyToken(c *gin.Context) {
+	h.requestWorkBuddyRegionToken(c, workbuddyauth.CNRegion)
+}
+
+func (h *Handler) requestWorkBuddyRegionToken(c *gin.Context, region workbuddyauth.RegionConfig) {
 	ctx := context.Background()
 	ctx = PopulateAuthContext(ctx, c)
 
-	state := fmt.Sprintf("workbuddy-%d", time.Now().UnixNano())
-	authSvc := workbuddyauth.NewWorkBuddyAuth(h.cfg)
+	provider := region.Provider
+	state := fmt.Sprintf("%s-%d", provider, time.Now().UnixNano())
+	authSvc := workbuddyauth.NewWorkBuddyAuthWithRegion(h.cfg, region)
 
 	authState, errFetchState := authSvc.FetchAuthState(ctx)
 	if errFetchState != nil {
-		log.Errorf("Failed to start WorkBuddy auth flow: %v", errFetchState)
+		log.Errorf("Failed to start %s auth flow: %v", provider, errFetchState)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to start device authorization flow"})
 		return
 	}
 
 	authURL := strings.TrimSpace(authState.AuthURL)
 
-	RegisterOAuthSession(state, "workbuddy")
+	sessionStore := oauthSessions
+	sessionStore.Register(state, provider)
 
 	go func() {
 		pollCtx, cancelPoll := context.WithCancel(ctx)
-		defer cancelPoll()
-		go watchOAuthSessionCancel(pollCtx, cancelPoll, state, "workbuddy")
+		watchDone := make(chan struct{})
+		go func() {
+			defer close(watchDone)
+			watchOAuthSessionCancelOnStore(pollCtx, cancelPoll, sessionStore, state, provider)
+		}()
+		defer func() {
+			cancelPoll()
+			<-watchDone
+		}()
 
-		log.Info("Waiting for WorkBuddy authentication...")
+		log.Infof("Waiting for %s authentication...", provider)
 		storage, errPoll := authSvc.PollForToken(pollCtx, authState.State)
 		if errPoll != nil {
-			if !IsOAuthSessionPending(state, "workbuddy") {
+			if !sessionStore.IsPending(state, provider) {
 				return
 			}
-			log.Errorf("WorkBuddy authentication failed: %v", errPoll)
-			SetOAuthSessionError(state, oauthSessionErrorWithCause("Authentication failed", errPoll))
+			log.Errorf("%s authentication failed: %v", provider, errPoll)
+			sessionStore.SetError(state, oauthSessionErrorWithCause("Authentication failed", errPoll))
 			return
 		}
-		if !IsOAuthSessionPending(state, "workbuddy") {
+		if !sessionStore.IsPending(state, provider) {
 			return
 		}
 
 		// Resolve account identity for request headers. Non-fatal on failure.
 		if account, errAccount := authSvc.FetchAccountIdentity(pollCtx, authState.State, storage.AccessToken); errAccount != nil {
-			log.Warnf("WorkBuddy: failed to fetch account identity: %v", errAccount)
+			log.Warnf("%s: failed to fetch account identity: %v", provider, errAccount)
 		} else {
 			storage.UserID = account.UserID
 			storage.EnterpriseID = account.EnterpriseID
@@ -2127,9 +2147,9 @@ func (h *Handler) RequestWorkBuddyToken(c *gin.Context) {
 			storage.UserID, _ = authSvc.DecodeUserID(storage.AccessToken)
 		}
 
-		fileName := fmt.Sprintf("workbuddy-%s.json", storage.UserID)
+		fileName := fmt.Sprintf("%s-%s.json", provider, storage.UserID)
 		if storage.UserID == "" {
-			fileName = fmt.Sprintf("workbuddy-%d.json", time.Now().UnixNano())
+			fileName = fmt.Sprintf("%s-%d.json", provider, time.Now().UnixNano())
 		}
 
 		label := strings.TrimSpace(storage.Nickname)
@@ -2137,11 +2157,11 @@ func (h *Handler) RequestWorkBuddyToken(c *gin.Context) {
 			label = strings.TrimSpace(storage.UserID)
 		}
 		if label == "" {
-			label = "workbuddy-user"
+			label = provider + "-user"
 		}
 
 		metadata := map[string]any{
-			"type":          "workbuddy",
+			"type":          provider,
 			"access_token":  storage.AccessToken,
 			"refresh_token": storage.RefreshToken,
 			"uid":           storage.UserID,
@@ -2153,10 +2173,16 @@ func (h *Handler) RequestWorkBuddyToken(c *gin.Context) {
 			"device_token":  storage.DeviceToken,
 			"auth_kind":     "oauth",
 		}
+		if region.Realm == "cn" && storage.ExpiresIn > 0 {
+			metadata["expires_in"] = storage.ExpiresIn
+		}
+		if region.Realm == "cn" && storage.UserID != "" {
+			metadata["user_id"] = storage.UserID
+		}
 
 		record := &coreauth.Auth{
 			ID:         fileName,
-			Provider:   "workbuddy",
+			Provider:   provider,
 			FileName:   fileName,
 			Label:      label,
 			Storage:    storage,
@@ -2164,18 +2190,18 @@ func (h *Handler) RequestWorkBuddyToken(c *gin.Context) {
 			Attributes: map[string]string{"auth_kind": "oauth"},
 		}
 
-		if errGuard := guardOAuthSessionPendingForSave(state, "workbuddy"); errGuard != nil {
+		if errGuard := sessionStore.ClaimForSave(state, provider); errGuard != nil {
 			return
 		}
 		savedPath, errSave := h.saveTokenRecord(ctx, record)
 		if errSave != nil {
-			log.Errorf("Failed to save WorkBuddy token to file: %v", errSave)
-			SetOAuthSessionError(state, "Failed to save token to file")
+			log.Errorf("Failed to save %s token to file: %v", provider, errSave)
+			sessionStore.SetError(state, "Failed to save token to file")
 			return
 		}
 
-		CompleteOAuthSessionWithMetadata(state, map[string]any{"file_name": fileName})
-		log.Infof("WorkBuddy authentication successful! Token saved to %s", savedPath)
+		sessionStore.CompleteWithMetadata(state, map[string]any{"file_name": fileName})
+		log.Infof("%s authentication successful! Token saved to %s", provider, savedPath)
 	}()
 
 	response := gin.H{"status": "ok", "url": authURL, "state": state, "flow": "device"}

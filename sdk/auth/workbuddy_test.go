@@ -478,3 +478,14 @@ func TestWorkBuddy11140During401RefreshSkipsRetryAndTransientSaveFailureHeals(t 
 		}
 	})
 }
+
+func TestCodeBuddyAuthenticatorIdentityAndRefreshLead(t *testing.T) {
+	authenticator := NewCodeBuddyAuthenticator()
+	if got := authenticator.Provider(); got != "codebuddy" {
+		t.Fatalf("Provider() = %q, want codebuddy", got)
+	}
+	lead := authenticator.RefreshLead()
+	if lead == nil || *lead != 24*time.Hour {
+		t.Fatalf("RefreshLead() = %v, want 24h", lead)
+	}
+}

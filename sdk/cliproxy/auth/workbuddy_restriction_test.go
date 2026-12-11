@@ -2,6 +2,7 @@ package auth
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"sync/atomic"
 	"testing"
@@ -24,11 +25,17 @@ func (e fakeWorkBuddyRestrictedErr) IsAccountRestricted() bool { return e.accoun
 func (e fakeWorkBuddyRestrictedErr) IsRequestScoped() bool     { return e.requestScoped }
 
 type fakeWorkBuddyExecutor struct {
-	calls atomic.Int32
-	err   error
+	provider string
+	calls    atomic.Int32
+	err      error
 }
 
-func (e *fakeWorkBuddyExecutor) Identifier() string { return "workbuddy" }
+func (e *fakeWorkBuddyExecutor) Identifier() string {
+	if e.provider != "" {
+		return e.provider
+	}
+	return "workbuddy"
+}
 func (e *fakeWorkBuddyExecutor) Execute(_ context.Context, _ *Auth, _ cliproxyexecutor.Request, _ cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
 	e.calls.Add(1)
 	return cliproxyexecutor.Response{}, e.err
@@ -371,6 +378,227 @@ func TestWorkBuddy11140AllowsRetryRoundAndRouteFallbackToHealthyAuth(t *testing.
 		}
 		if got := exec.healthyCalls.Load(); got != 1 {
 			t.Fatalf("healthy calls = %d, want 1", got)
+		}
+	})
+}
+
+func TestCodeBuddyCN11140And11128Handling(t *testing.T) {
+	t.Run("11140 disables only restricted CN auth and never retries", func(t *testing.T) {
+		exec := &fakeWorkBuddyExecutor{
+			provider: "codebuddy",
+			err: fakeWorkBuddyRestrictedErr{
+				code:              http.StatusForbidden,
+				msg:               `{"code":11140,"error_code":"workbuddy_account_restricted","message":"restricted, appeal via SUBMIT_FEEDBACK","actions":["SUBMIT_FEEDBACK"]}`,
+				accountRestricted: true,
+			},
+		}
+		mgr := NewManager(nil, nil, nil)
+		mgr.RegisterExecutor(exec)
+		authRec := &Auth{ID: "cbcn-11140", Provider: "codebuddy", Status: StatusActive}
+		if _, err := mgr.Register(context.Background(), authRec); err != nil {
+			t.Fatalf("Register: %v", err)
+		}
+		registry.GetGlobalRegistry().RegisterClient(authRec.ID, "codebuddy", []*registry.ModelInfo{{
+			ID: "deepseek-v4.1-flash", Type: "codebuddy", OwnedBy: "codebuddy",
+		}})
+		t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(authRec.ID) })
+
+		_, err := mgr.Execute(context.Background(), []string{"codebuddy"}, cliproxyexecutor.Request{Model: "deepseek-v4.1-flash"}, cliproxyexecutor.Options{})
+		if err == nil {
+			t.Fatal("Execute() = nil, want 11140 error")
+		}
+		if got := exec.calls.Load(); got != 1 {
+			t.Fatalf("calls = %d, want 1", got)
+		}
+		stored, ok := mgr.GetByID(authRec.ID)
+		if !ok || !stored.Disabled || stored.Status != StatusDisabled || stored.StatusMessage != AccountRestrictedMessage {
+			t.Fatalf("stored = %+v, want disabled with restricted message", stored)
+		}
+		_, _ = mgr.Execute(context.Background(), []string{"codebuddy"}, cliproxyexecutor.Request{Model: "deepseek-v4.1-flash"}, cliproxyexecutor.Options{})
+		if got := exec.calls.Load(); got != 1 {
+			t.Fatalf("calls after second request = %d, want 1 (never call restricted CN account)", got)
+		}
+	})
+
+	t.Run("11128 applies zero penalty on CN auth", func(t *testing.T) {
+		exec := &fakeWorkBuddyExecutor{
+			provider: "codebuddy",
+			err: fakeWorkBuddyRestrictedErr{
+				code:          http.StatusBadRequest,
+				msg:           `{"code":11128,"error_code":"request_scoped","message":"request blocked by upstream channel check"}`,
+				requestScoped: true,
+			},
+		}
+		mgr := NewManager(nil, nil, nil)
+		mgr.RegisterExecutor(exec)
+		authRec := &Auth{ID: "cbcn-11128", Provider: "codebuddy", Status: StatusActive}
+		if _, err := mgr.Register(context.Background(), authRec); err != nil {
+			t.Fatalf("Register: %v", err)
+		}
+		registry.GetGlobalRegistry().RegisterClient(authRec.ID, "codebuddy", []*registry.ModelInfo{{
+			ID: "deepseek-v4.1-flash", Type: "codebuddy", OwnedBy: "codebuddy",
+		}})
+		t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(authRec.ID) })
+
+		_, err := mgr.Execute(context.Background(), []string{"codebuddy"}, cliproxyexecutor.Request{Model: "deepseek-v4.1-flash"}, cliproxyexecutor.Options{})
+		if err == nil {
+			t.Fatal("Execute() = nil, want 11128 error")
+		}
+		stored, ok := mgr.GetByID(authRec.ID)
+		if !ok || stored.Disabled || stored.Unavailable || stored.Status == StatusDisabled || !stored.NextRetryAfter.IsZero() {
+			t.Fatalf("CN 11128 must not penalize auth: %+v", stored)
+		}
+	})
+}
+
+type blockingRefreshWorkBuddyExecutor struct {
+	provider   string
+	calls      atomic.Int32
+	started    chan struct{}
+	release    chan struct{}
+	refreshErr error
+}
+
+func (e *blockingRefreshWorkBuddyExecutor) Identifier() string { return e.provider }
+func (e *blockingRefreshWorkBuddyExecutor) Execute(context.Context, *Auth, cliproxyexecutor.Request, cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
+	return cliproxyexecutor.Response{}, nil
+}
+func (e *blockingRefreshWorkBuddyExecutor) ExecuteStream(context.Context, *Auth, cliproxyexecutor.Request, cliproxyexecutor.Options) (*cliproxyexecutor.StreamResult, error) {
+	return nil, nil
+}
+func (e *blockingRefreshWorkBuddyExecutor) Refresh(context.Context, *Auth) (*Auth, error) {
+	e.calls.Add(1)
+	if e.started != nil {
+		select {
+		case e.started <- struct{}{}:
+		default:
+		}
+	}
+	if e.release != nil {
+		<-e.release
+	}
+	return nil, e.refreshErr
+}
+func (e *blockingRefreshWorkBuddyExecutor) CountTokens(context.Context, *Auth, cliproxyexecutor.Request, cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
+	return cliproxyexecutor.Response{}, nil
+}
+func (e *blockingRefreshWorkBuddyExecutor) HttpRequest(context.Context, *Auth, *http.Request) (*http.Response, error) {
+	return nil, nil
+}
+
+type failingOnceAuthStore struct {
+	failNext atomic.Bool
+	saves    atomic.Int32
+	last     atomic.Pointer[Auth]
+	saveErr  error
+}
+
+func (s *failingOnceAuthStore) List(context.Context) ([]*Auth, error) { return nil, nil }
+func (s *failingOnceAuthStore) Save(_ context.Context, auth *Auth) (string, error) {
+	s.saves.Add(1)
+	if s.failNext.Swap(false) {
+		return "", s.saveErr
+	}
+	s.last.Store(auth.Clone())
+	return auth.ID, nil
+}
+func (s *failingOnceAuthStore) Delete(context.Context, string) error { return nil }
+
+func TestCodeBuddyRefresh11140GuardedVersionAndPersistHeal(t *testing.T) {
+	err11140 := fakeWorkBuddyRestrictedErr{
+		code:              http.StatusForbidden,
+		msg:               `{"code":11140,"error_code":"workbuddy_account_restricted","message":"restricted, appeal via SUBMIT_FEEDBACK","actions":["SUBMIT_FEEDBACK"]}`,
+		accountRestricted: true,
+	}
+
+	t.Run("stale 11140 refresh does not disable same-ID replacement", func(t *testing.T) {
+		exec := &blockingRefreshWorkBuddyExecutor{
+			provider:   "codebuddy",
+			started:    make(chan struct{}, 1),
+			release:    make(chan struct{}),
+			refreshErr: err11140,
+		}
+		mgr := NewManager(nil, nil, nil)
+		mgr.RegisterExecutor(exec)
+		orig := &Auth{
+			ID:       "cbcn-replace-1",
+			Provider: "codebuddy",
+			Status:   StatusActive,
+			Metadata: map[string]any{"access_token": "old-tok", "refresh_token": "old-rt"},
+		}
+		if _, err := mgr.Register(context.Background(), orig); err != nil {
+			t.Fatalf("Register: %v", err)
+		}
+
+		done := make(chan error, 1)
+		go func() {
+			_, err := mgr.refreshAuthForRequest(context.Background(), orig.ID, "")
+			done <- err
+		}()
+		<-exec.started
+
+		replacement := &Auth{
+			ID:       orig.ID,
+			Provider: "codebuddy",
+			Status:   StatusActive,
+			Metadata: map[string]any{"access_token": "new-tok", "refresh_token": "new-rt"},
+		}
+		if _, err := mgr.Update(context.Background(), replacement); err != nil {
+			t.Fatalf("Update replacement: %v", err)
+		}
+		close(exec.release)
+		<-done
+
+		cur, ok := mgr.GetByID(orig.ID)
+		if !ok || cur.Disabled || cur.Status != StatusActive || IsAuthAccountRestricted(cur) {
+			t.Fatalf("replacement credential was wrongly disabled by stale 11140 refresh: %+v", cur)
+		}
+	})
+
+	t.Run("persist failure propagates error and heals locally with zero upstream calls", func(t *testing.T) {
+		errEIO := errors.New("transient disk EIO")
+		store := &failingOnceAuthStore{saveErr: errEIO}
+		exec := &blockingRefreshWorkBuddyExecutor{
+			provider:   "codebuddy",
+			refreshErr: err11140,
+		}
+		mgr := NewManager(store, nil, nil)
+		mgr.RegisterExecutor(exec)
+		authRec := &Auth{
+			ID:       "cbcn-persist-heal-1",
+			Provider: "codebuddy",
+			Status:   StatusActive,
+			Metadata: map[string]any{"access_token": "tok", "refresh_token": "rt"},
+		}
+		if _, err := mgr.Register(context.Background(), authRec); err != nil {
+			t.Fatalf("Register: %v", err)
+		}
+		store.failNext.Store(true)
+
+		_, err := mgr.refreshAuthForRequest(context.Background(), authRec.ID, "")
+		if !errors.Is(err, errEIO) || !IsAccountRestrictedError(err) {
+			t.Fatalf("refresh error = %v, want wrapped errEIO + IsAccountRestrictedError", err)
+		}
+		cur, ok := mgr.GetByID(authRec.ID)
+		if !ok || !cur.Disabled || !IsAuthAccountRestricted(cur) || cur.NextRefreshAfter.IsZero() {
+			t.Fatalf("after persist failure auth = %+v, want disabled + restricted + scheduled persist heal", cur)
+		}
+
+		// Retry heals disk persistence without calling upstream Refresh again.
+		_, err2 := mgr.refreshAuthForRequest(context.Background(), authRec.ID, "")
+		if !IsAccountRestrictedError(err2) {
+			t.Fatalf("heal retry error = %v, want IsAccountRestrictedError", err2)
+		}
+		if got := exec.calls.Load(); got != 1 {
+			t.Fatalf("upstream Refresh calls = %d, want 1 (zero upstream calls on heal retry)", got)
+		}
+		healed, _ := mgr.GetByID(authRec.ID)
+		if !healed.NextRefreshAfter.IsZero() {
+			t.Fatalf("NextRefreshAfter = %v after successful heal, want zero", healed.NextRefreshAfter)
+		}
+		persisted := store.last.Load()
+		if persisted == nil || !persisted.Disabled || !IsAuthAccountRestricted(persisted) {
+			t.Fatalf("persisted auth after heal = %+v, want disabled & restricted", persisted)
 		}
 	})
 }

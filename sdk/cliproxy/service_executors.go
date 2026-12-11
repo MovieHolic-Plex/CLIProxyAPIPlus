@@ -226,6 +226,7 @@ func baselineExecutorAuths() []*coreauth.Auth {
 		"xai",
 		"cline",
 		"workbuddy",
+		"codebuddy",
 		"kilo",
 		"kilo-gateway",
 		"devin",
@@ -377,6 +378,8 @@ func (s *Service) registerExecutorForAuth(a *coreauth.Auth, forceReplace bool) {
 		s.coreManager.RegisterExecutor(executor.NewClineExecutor(cfg))
 	case "workbuddy":
 		s.coreManager.RegisterExecutor(executor.NewWorkBuddyExecutor(cfg))
+	case "codebuddy":
+		s.coreManager.RegisterExecutor(executor.NewCodeBuddyExecutor(cfg))
 	case "kilo", "kilocode":
 		s.coreManager.RegisterExecutor(executor.NewKiloExecutor(cfg))
 	case "alysis":

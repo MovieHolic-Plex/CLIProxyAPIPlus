@@ -2,17 +2,15 @@ package auth
 
 import (
 	"context"
-	"fmt"
 	"time"
 
-	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/codebuddy"
-	"github.com/router-for-me/CLIProxyAPI/v8/internal/browser"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/workbuddy"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
-	log "github.com/sirupsen/logrus"
 )
 
-// CodeBuddyAuthenticator implements the browser OAuth polling flow for CodeBuddy.
+// CodeBuddyAuthenticator implements the browser OAuth polling flow for CodeBuddy CN,
+// reusing the shared regional login implementation with workbuddy.CNRegion.
 type CodeBuddyAuthenticator struct{}
 
 // NewCodeBuddyAuthenticator constructs a new CodeBuddy authenticator.
@@ -22,7 +20,7 @@ func NewCodeBuddyAuthenticator() Authenticator {
 
 // Provider returns the provider key for codebuddy.
 func (CodeBuddyAuthenticator) Provider() string {
-	return "codebuddy"
+	return workbuddy.CNRegion.Provider
 }
 
 // codeBuddyRefreshLead is the duration before token expiry when a refresh should be attempted.
@@ -34,62 +32,7 @@ func (CodeBuddyAuthenticator) RefreshLead() *time.Duration {
 	return &codeBuddyRefreshLead
 }
 
-// Login initiates the browser OAuth flow for CodeBuddy.
+// Login initiates the browser OAuth flow for CodeBuddy CN.
 func (a CodeBuddyAuthenticator) Login(ctx context.Context, cfg *config.Config, opts *LoginOptions) (*coreauth.Auth, error) {
-	if cfg == nil {
-		return nil, fmt.Errorf("codebuddy: configuration is required")
-	}
-	if opts == nil {
-		opts = &LoginOptions{}
-	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-
-	authSvc := codebuddy.NewCodeBuddyAuth(cfg)
-
-	authState, err := authSvc.FetchAuthState(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("codebuddy: failed to fetch auth state: %w", err)
-	}
-
-	fmt.Printf("\nPlease open the following URL in your browser to login:\n\n  %s\n\n", authState.AuthURL)
-	fmt.Println("Waiting for authorization...")
-
-	if !opts.NoBrowser {
-		if browser.IsAvailable() {
-			if errOpen := browser.OpenURL(authState.AuthURL); errOpen != nil {
-				log.Debugf("codebuddy: failed to open browser: %v", errOpen)
-			}
-		}
-	}
-
-	storage, err := authSvc.PollForToken(ctx, authState.State)
-	if err != nil {
-		return nil, fmt.Errorf("codebuddy: %s: %w", codebuddy.GetUserFriendlyMessage(err), err)
-	}
-
-	fmt.Printf("\nSuccessfully logged in! (User ID: %s)\n", storage.UserID)
-
-	authID := fmt.Sprintf("codebuddy-%s.json", storage.UserID)
-
-	label := storage.UserID
-	if label == "" {
-		label = "codebuddy-user"
-	}
-
-	return &coreauth.Auth{
-		ID:       authID,
-		Provider: a.Provider(),
-		FileName: authID,
-		Label:    label,
-		Storage:  storage,
-		Metadata: map[string]any{
-			"access_token":  storage.AccessToken,
-			"refresh_token": storage.RefreshToken,
-			"user_id":       storage.UserID,
-			"domain":        storage.Domain,
-			"expires_in":    storage.ExpiresIn,
-		},
-	}, nil
+	return loginWorkBuddyRegion(ctx, cfg, opts, workbuddy.CNRegion)
 }

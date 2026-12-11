@@ -3,6 +3,7 @@ package cliproxy
 import (
 	"context"
 	"encoding/json"
+	"net/http"
 	"strconv"
 	"strings"
 	"time"
@@ -185,10 +186,52 @@ func (s *Service) registerModelsForAuthWithConfigAndCache(ctx context.Context, c
 	case "cline":
 		models = executor.FetchClineModels(ctx, a, s.cfg)
 		models = applyExcludedModels(models, excluded)
-	case "workbuddy":
-		models = executor.FetchWorkBuddyModels(ctx, a, s.cfg)
-		if len(models) == 0 {
-			models = registry.GetWorkBuddyModels()
+	case "workbuddy", "codebuddy":
+		restrictedDetected := false
+		shouldAbort := func() bool {
+			if s == nil || s.coreManager == nil {
+				return false
+			}
+			cur, ok := s.coreManager.GetByID(a.ID)
+			if !ok || cur == nil {
+				return true
+			}
+			return cur.Disabled || coreauth.IsAuthAccountRestricted(cur)
+		}
+		onRestricted := func(errRestricted error) {
+			restrictedDetected = true
+			if s == nil || s.coreManager == nil || errRestricted == nil {
+				return
+			}
+			s.coreManager.MarkResult(ctx, coreauth.Result{
+				AuthID:            a.ID,
+				Provider:          a.Provider,
+				Success:           false,
+				CredentialScope:   true,
+				CredentialVersion: a.CredentialVersion,
+				RegistrationEpoch: a.RegistrationEpoch,
+				AccountEpoch:      a.AccountEpoch,
+				Error: &coreauth.Error{
+					Code:       coreauth.ErrorCodeAccountRestricted,
+					Message:    coreauth.AccountRestrictedMessage,
+					HTTPStatus: http.StatusForbidden,
+				},
+			})
+		}
+		if provider == "codebuddy" {
+			models = executor.FetchCodeBuddyModelsWithAbort(ctx, a, cfg, shouldAbort, onRestricted)
+			if len(models) == 0 {
+				models = registry.GetCodeBuddyModels()
+			}
+		} else {
+			models = executor.FetchWorkBuddyModelsWithAbort(ctx, a, cfg, shouldAbort, onRestricted)
+			if len(models) == 0 {
+				models = registry.GetWorkBuddyModels()
+			}
+		}
+		if restrictedDetected {
+			s.unregisterModelsForAuthFenced(a, fence)
+			return
 		}
 		models = applyExcludedModels(models, excluded)
 	case "kilo", "kilocode":

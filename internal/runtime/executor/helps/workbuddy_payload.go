@@ -67,7 +67,12 @@ func normalizeWorkBuddyPayload(src []byte, supportedEfforts []string, defaultEff
 		obj["stream"] = true
 		changed = true
 	}
-	if _, exists := obj["stream_options"]; !exists {
+	if so, ok := obj["stream_options"].(map[string]any); ok {
+		if _, hasUsage := so["include_usage"]; !hasUsage {
+			so["include_usage"] = true
+			changed = true
+		}
+	} else if _, exists := obj["stream_options"]; !exists {
 		obj["stream_options"] = map[string]any{"include_usage": true}
 		changed = true
 	}

@@ -36,8 +36,13 @@ func (WorkBuddyAuthenticator) RefreshLead() *time.Duration {
 
 // Login initiates the browser OAuth flow for WorkBuddy and returns the persisted auth record.
 func (a WorkBuddyAuthenticator) Login(ctx context.Context, cfg *config.Config, opts *LoginOptions) (*coreauth.Auth, error) {
+	return loginWorkBuddyRegion(ctx, cfg, opts, workbuddy.GlobalRegion)
+}
+
+func loginWorkBuddyRegion(ctx context.Context, cfg *config.Config, opts *LoginOptions, region workbuddy.RegionConfig) (*coreauth.Auth, error) {
+	provider := region.Provider
 	if cfg == nil {
-		return nil, fmt.Errorf("workbuddy: configuration is required")
+		return nil, fmt.Errorf("%s: configuration is required", provider)
 	}
 	if opts == nil {
 		opts = &LoginOptions{}
@@ -46,11 +51,11 @@ func (a WorkBuddyAuthenticator) Login(ctx context.Context, cfg *config.Config, o
 		ctx = context.Background()
 	}
 
-	authSvc := workbuddy.NewWorkBuddyAuth(cfg)
+	authSvc := workbuddy.NewWorkBuddyAuthWithRegion(cfg, region)
 
 	authState, err := authSvc.FetchAuthState(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("workbuddy: failed to fetch auth state: %w", err)
+		return nil, fmt.Errorf("%s: failed to fetch auth state: %w", provider, err)
 	}
 
 	fmt.Printf("\nPlease open the following URL in your browser to login:\n\n  %s\n\n", authState.AuthURL)
@@ -59,20 +64,20 @@ func (a WorkBuddyAuthenticator) Login(ctx context.Context, cfg *config.Config, o
 	if !opts.NoBrowser {
 		if browser.IsAvailable() {
 			if errOpen := browser.OpenURL(authState.AuthURL); errOpen != nil {
-				log.Debugf("workbuddy: failed to open browser: %v", errOpen)
+				log.Debugf("%s: failed to open browser: %v", provider, errOpen)
 			}
 		}
 	}
 
 	storage, err := authSvc.PollForToken(ctx, authState.State)
 	if err != nil {
-		return nil, fmt.Errorf("workbuddy: %s: %w", workbuddy.GetUserFriendlyMessage(err), err)
+		return nil, fmt.Errorf("%s: %s: %w", provider, workbuddy.GetUserFriendlyMessage(err), err)
 	}
 
-	// Resolve the account identity used by WorkBuddy request headers. Identity lookup
-	// failure is non-fatal: the JWT sub claim is a valid fallback.
+	// Resolve the account identity used by WorkBuddy/CodeBuddy request headers.
+	// Identity lookup failure is non-fatal: the JWT sub claim is a valid fallback.
 	if account, errAccount := authSvc.FetchAccountIdentity(ctx, authState.State, storage.AccessToken); errAccount != nil {
-		log.Warnf("workbuddy: failed to fetch account identity: %v", errAccount)
+		log.Warnf("%s: failed to fetch account identity: %v", provider, errAccount)
 	} else {
 		storage.UserID = account.UserID
 		storage.EnterpriseID = account.EnterpriseID
@@ -82,9 +87,9 @@ func (a WorkBuddyAuthenticator) Login(ctx context.Context, cfg *config.Config, o
 		storage.UserID, _ = authSvc.DecodeUserID(storage.AccessToken)
 	}
 
-	authID := fmt.Sprintf("workbuddy-%s.json", storage.UserID)
+	authID := fmt.Sprintf("%s-%s.json", provider, storage.UserID)
 	if storage.UserID == "" {
-		authID = fmt.Sprintf("workbuddy-%s.json", uuid.NewString()[:8])
+		authID = fmt.Sprintf("%s-%s.json", provider, uuid.NewString()[:8])
 	}
 
 	label := storage.Nickname
@@ -92,27 +97,38 @@ func (a WorkBuddyAuthenticator) Login(ctx context.Context, cfg *config.Config, o
 		label = storage.UserID
 	}
 	if label == "" {
-		label = "workbuddy-user"
+		label = provider + "-user"
 	}
 
 	fmt.Printf("\nSuccessfully logged in! (User ID: %s)\n", storage.UserID)
 
+	metadata := map[string]any{
+		"type":          provider,
+		"access_token":  storage.AccessToken,
+		"refresh_token": storage.RefreshToken,
+		"uid":           storage.UserID,
+		"domain":        storage.Domain,
+		"realm":         storage.Realm,
+		"expires_at":    storage.ExpiresAt,
+		"enterprise_id": storage.EnterpriseID,
+		"nickname":      storage.Nickname,
+		"device_token":  storage.DeviceToken,
+		"auth_kind":     "oauth",
+	}
+	if region.Realm == "cn" && storage.ExpiresIn > 0 {
+		metadata["expires_in"] = storage.ExpiresIn
+	}
+	if provider == workbuddy.CNRegion.Provider && storage.UserID != "" {
+		metadata["user_id"] = storage.UserID
+	}
+
 	return &coreauth.Auth{
-		ID:       authID,
-		Provider: a.Provider(),
-		FileName: authID,
-		Label:    label,
-		Storage:  storage,
-		Metadata: map[string]any{
-			"access_token":  storage.AccessToken,
-			"refresh_token": storage.RefreshToken,
-			"uid":           storage.UserID,
-			"domain":        storage.Domain,
-			"realm":         storage.Realm,
-			"expires_at":    storage.ExpiresAt,
-			"enterprise_id": storage.EnterpriseID,
-			"nickname":      storage.Nickname,
-			"device_token":  storage.DeviceToken,
-		},
+		ID:         authID,
+		Provider:   provider,
+		FileName:   authID,
+		Label:      label,
+		Storage:    storage,
+		Metadata:   metadata,
+		Attributes: map[string]string{"auth_kind": "oauth"},
 	}, nil
 }

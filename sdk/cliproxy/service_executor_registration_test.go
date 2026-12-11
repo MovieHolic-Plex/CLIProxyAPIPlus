@@ -92,6 +92,7 @@ func TestRegisterAvailableExecutors(t *testing.T) {
 		"kimi.ai",
 		"xai",
 		"workbuddy",
+		"codebuddy",
 		"openai-compatibility",
 		"plugin-provider",
 	}
@@ -200,6 +201,18 @@ func TestRegisterExecutorForAuth_WorkBuddyUsesNativeExecutor(t *testing.T) {
 	}
 	if _, isOpenAICompat := resolved.(*runtimeexecutor.OpenAICompatExecutor); isOpenAICompat {
 		t.Fatalf("workbuddy executor type = %T, must not use OpenAICompatExecutor", resolved)
+	}
+
+	service.registerExecutorForAuth(&coreauth.Auth{ID: "codebuddy-oauth", Provider: "codebuddy"}, true)
+	resolvedCN, okCN := service.coreManager.Executor("codebuddy")
+	if !okCN || resolvedCN == nil {
+		t.Fatal("expected native codebuddy CN executor")
+	}
+	if _, okCodeBuddy := resolvedCN.(*runtimeexecutor.CodeBuddyExecutor); !okCodeBuddy {
+		t.Fatalf("codebuddy executor type = %T, want *executor.CodeBuddyExecutor", resolvedCN)
+	}
+	if resolvedCN.Identifier() != "codebuddy" {
+		t.Fatalf("codebuddy executor Identifier() = %q, want codebuddy", resolvedCN.Identifier())
 	}
 }
 

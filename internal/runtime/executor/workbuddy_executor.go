@@ -34,8 +34,11 @@ const (
 	workBuddyAnonymousUserID  = "anonymous_00000000"
 )
 
-// workBuddyBaseURL is mutable for tests; production uses the official CodeBuddy CLI global boundary.
-var workBuddyBaseURL = workbuddy.BaseURL
+// workBuddyBaseURL and codeBuddyBaseURL are mutable for tests; production uses each region's official CLI boundary.
+var (
+	workBuddyBaseURL = workbuddy.GlobalRegion.BaseURL
+	codeBuddyBaseURL = workbuddy.CNRegion.BaseURL
+)
 
 // workBuddyCapturedCLIHeaders are the constant headers captured from official
 // @tencent-ai/codebuddy-code 2.191.0 logged in with OAuth (Bearer only).
@@ -65,21 +68,48 @@ var workBuddyCapturedCLIHeaders = map[string]string{
 	"X-Stainless-Runtime-Version": "v24.22.3",
 }
 
-// WorkBuddyExecutor handles requests to the WorkBuddy global realm API.
+// WorkBuddyExecutor handles requests to the WorkBuddy/CodeBuddy API for a configured region (Global or CN).
 type WorkBuddyExecutor struct {
-	cfg *config.Config
+	cfg    *config.Config
+	region workbuddy.RegionConfig
 }
 
-// NewWorkBuddyExecutor creates a new WorkBuddy executor instance.
+// NewWorkBuddyExecutor creates a new WorkBuddy global executor instance.
 func NewWorkBuddyExecutor(cfg *config.Config) *WorkBuddyExecutor {
-	return &WorkBuddyExecutor{cfg: cfg}
+	return NewWorkBuddyExecutorForRegion(cfg, workbuddy.GlobalRegion)
 }
 
-// Identifier returns the unique identifier for this executor.
-func (e *WorkBuddyExecutor) Identifier() string { return workBuddyAuthType }
+// NewWorkBuddyExecutorForRegion creates an executor bound to the specified region (Global or CN).
+func NewWorkBuddyExecutorForRegion(cfg *config.Config, region workbuddy.RegionConfig) *WorkBuddyExecutor {
+	if strings.TrimSpace(region.Provider) == "" {
+		region = workbuddy.GlobalRegion
+	}
+	return &WorkBuddyExecutor{cfg: cfg, region: region}
+}
 
-// workBuddyCredentials extracts the request identity from auth metadata.
+func (e *WorkBuddyExecutor) effectiveRegion() workbuddy.RegionConfig {
+	if e == nil || strings.TrimSpace(e.region.Provider) == "" {
+		return workbuddy.GlobalRegion
+	}
+	return e.region
+}
+
+func (e *WorkBuddyExecutor) effectiveBaseURL() string {
+	if e.effectiveRegion().Provider == workbuddy.CNRegion.Provider {
+		return codeBuddyBaseURL
+	}
+	return workBuddyBaseURL
+}
+
+// Identifier returns the unique identifier for this executor ("workbuddy" or "codebuddy").
+func (e *WorkBuddyExecutor) Identifier() string { return e.effectiveRegion().Provider }
+
+// workBuddyCredentials extracts the request identity from auth metadata using the global default domain.
 func workBuddyCredentials(auth *cliproxyauth.Auth) (accessToken, userID, enterpriseID, domain string) {
+	return workBuddyCredentialsForRegion(auth, workbuddy.GlobalRegion)
+}
+
+func workBuddyCredentialsForRegion(auth *cliproxyauth.Auth, region workbuddy.RegionConfig) (accessToken, userID, enterpriseID, domain string) {
 	if auth == nil {
 		return "", "", "", ""
 	}
@@ -89,12 +119,12 @@ func workBuddyCredentials(auth *cliproxyauth.Auth) (accessToken, userID, enterpr
 		userID = metaStringValue(auth.Metadata, "user_id")
 	}
 	if userID == "" && accessToken != "" {
-		userID, _ = workbuddy.NewWorkBuddyAuth(nil).DecodeUserID(accessToken)
+		userID, _ = workbuddy.NewWorkBuddyAuthWithRegion(nil, region).DecodeUserID(accessToken)
 	}
 	enterpriseID = metaStringValue(auth.Metadata, "enterprise_id")
 	domain = metaStringValue(auth.Metadata, "domain")
 	if domain == "" {
-		domain = workbuddy.DefaultDomain
+		domain = region.DefaultDomain
 	}
 	return
 }
@@ -104,9 +134,10 @@ func (e *WorkBuddyExecutor) PrepareRequest(req *http.Request, auth *cliproxyauth
 	if req == nil {
 		return nil
 	}
-	accessToken, userID, enterpriseID, domain := workBuddyCredentials(auth)
+	region := e.effectiveRegion()
+	accessToken, userID, enterpriseID, domain := workBuddyCredentialsForRegion(auth, region)
 	if accessToken == "" {
-		return fmt.Errorf("workbuddy: missing access token")
+		return fmt.Errorf("%s: missing access token", region.Provider)
 	}
 	e.applyHeaders(req, accessToken, userID, enterpriseID, domain)
 	return nil
@@ -115,7 +146,7 @@ func (e *WorkBuddyExecutor) PrepareRequest(req *http.Request, auth *cliproxyauth
 // HttpRequest executes a raw HTTP request.
 func (e *WorkBuddyExecutor) HttpRequest(ctx context.Context, auth *cliproxyauth.Auth, req *http.Request) (*http.Response, error) {
 	if req == nil {
-		return nil, fmt.Errorf("workbuddy executor: request is nil")
+		return nil, fmt.Errorf("%s executor: request is nil", e.Identifier())
 	}
 	if ctx == nil {
 		ctx = req.Context()
@@ -133,9 +164,12 @@ func (e *WorkBuddyExecutor) applyHeaders(req *http.Request, accessToken, userID,
 	if req == nil {
 		return
 	}
+	region := e.effectiveRegion()
 	for name, value := range workBuddyCapturedCLIHeaders {
 		req.Header.Set(name, value)
 	}
+	req.Header.Set("User-Agent", region.UserAgent)
+	req.Header.Set("X-Ide-Version", region.CLIVersion)
 	req.Header.Del("X-API-Key")
 	req.Header.Del("X-Api-Key")
 	req.Header.Set("Authorization", "Bearer "+accessToken)
@@ -146,7 +180,7 @@ func (e *WorkBuddyExecutor) applyHeaders(req *http.Request, accessToken, userID,
 	req.Header.Set("X-User-Id", uid)
 	dom := strings.TrimSpace(domain)
 	if dom == "" {
-		dom = workbuddy.DefaultDomain
+		dom = region.DefaultDomain
 	}
 	req.Header.Set("X-Domain", dom)
 	if strings.TrimSpace(enterpriseID) != "" {
@@ -171,7 +205,7 @@ func (e *WorkBuddyExecutor) applyHeaders(req *http.Request, accessToken, userID,
 	req.Header.Set("X-Trace-Id", traceID)
 	req.Header.Set("B3", traceID+"-"+spanID+"-1-"+parentSpanID)
 	req.Header.Set("Traceparent", "00-"+traceID+"-"+spanID+"-01")
-	req.Header.Set("Baggage", "codebuddy.session_id="+convID+",codebuddy.conversation_request_id="+reqID)
+	req.Header.Set("Baggage", "codebuddy.session_id="+convID+",workbuddy.client_platform=pc,codebuddy.conversation_request_id="+reqID)
 }
 
 func workBuddyRandomHex(n int) string {
@@ -196,6 +230,7 @@ type workBuddyStatusError struct {
 func (e workBuddyStatusError) Error() string             { return e.msg }
 func (e workBuddyStatusError) StatusCode() int           { return e.code }
 func (e workBuddyStatusError) Body() []byte              { return []byte(e.msg) }
+func (e workBuddyStatusError) ResponseBody() []byte      { return []byte(e.msg) }
 func (e workBuddyStatusError) IsAccountRestricted() bool { return e.accountRestricted }
 func (e workBuddyStatusError) IsRequestScoped() bool     { return e.requestScoped }
 
@@ -367,17 +402,22 @@ func (e *WorkBuddyExecutor) translatePayload(ctx context.Context, req cliproxyex
 	}
 	originalTranslated := sdktranslator.TranslateRequest(from, to, baseModel, originalPayloadSource, true)
 	translated := sdktranslator.TranslateRequest(from, to, baseModel, req.Payload, true)
-	scrubbed, _ := helps.ScrubWorkBuddyBlockedTokens(translated)
-	requestedModel := payloadRequestedModel(opts, req.Model)
-	translated = helps.ApplyPayloadConfigWithRootAndMirror(e.cfg, baseModel, to.String(), "", translated, scrubbed, originalTranslated, requestedModel, "")
 	var supportedEfforts []string
 	defaultEffort := ""
-	if modelInfo := registry.LookupModelInfo(baseModel, workBuddyAuthType); modelInfo != nil && strings.EqualFold(modelInfo.Type, workBuddyAuthType) && modelInfo.Thinking != nil {
+	provider := e.Identifier()
+	if modelInfo := registry.LookupModelInfo(baseModel, provider); modelInfo != nil && strings.EqualFold(modelInfo.Type, provider) && modelInfo.Thinking != nil {
 		supportedEfforts = modelInfo.Thinking.Levels
 		defaultEffort = modelInfo.Thinking.DefaultEffort
 	}
-	translated, _ = helps.NormalizeWorkBuddyPayloadWithoutScrub(translated, supportedEfforts, defaultEffort)
-	return ensureWorkBuddySystemMessage(translated), nil
+	normalized, _ := helps.NormalizeWorkBuddyPayloadWithoutScrub(translated, supportedEfforts, defaultEffort)
+	normalized = ensureWorkBuddySystemMessage(normalized)
+	normalized, err := thinking.ApplyThinking(normalized, req.Model, from.String(), to.String(), provider)
+	if err != nil {
+		return nil, err
+	}
+	scrubbed, _ := helps.ScrubWorkBuddyBlockedTokens(normalized)
+	requestedModel := payloadRequestedModel(opts, req.Model)
+	return helps.ApplyPayloadConfigWithRootAndMirror(e.cfg, baseModel, to.String(), "", normalized, scrubbed, originalTranslated, requestedModel, ""), nil
 }
 
 // ensureWorkBuddySystemMessage prepends the neutral system message the WorkBuddy
@@ -405,9 +445,10 @@ func (e *WorkBuddyExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth
 	reporter := newUsageReporter(ctx, e.Identifier(), baseModel, auth)
 	defer reporter.trackFailure(ctx, &err)
 
-	accessToken, userID, enterpriseID, domain := workBuddyCredentials(auth)
+	region := e.effectiveRegion()
+	accessToken, userID, enterpriseID, domain := workBuddyCredentialsForRegion(auth, region)
 	if accessToken == "" {
-		return resp, fmt.Errorf("workbuddy: missing access token")
+		return resp, fmt.Errorf("%s: missing access token", region.Provider)
 	}
 
 	translated, err := e.translatePayload(ctx, req, opts, baseModel)
@@ -416,10 +457,6 @@ func (e *WorkBuddyExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth
 	}
 	from := opts.SourceFormat
 	to := sdktranslator.FromString("openai")
-	translated, err = thinking.ApplyThinking(translated, req.Model, from.String(), to.String(), e.Identifier())
-	if err != nil {
-		return resp, err
-	}
 
 	httpResp, err := e.chatRequest(ctx, auth, translated, accessToken, userID, enterpriseID, domain)
 	if err != nil {
@@ -468,9 +505,10 @@ func (e *WorkBuddyExecutor) ExecuteStream(ctx context.Context, auth *cliproxyaut
 	reporter := newUsageReporter(ctx, e.Identifier(), baseModel, auth)
 	defer reporter.trackFailure(ctx, &err)
 
-	accessToken, userID, enterpriseID, domain := workBuddyCredentials(auth)
+	region := e.effectiveRegion()
+	accessToken, userID, enterpriseID, domain := workBuddyCredentialsForRegion(auth, region)
 	if accessToken == "" {
-		return nil, fmt.Errorf("workbuddy: missing access token")
+		return nil, fmt.Errorf("%s: missing access token", region.Provider)
 	}
 
 	translated, err := e.translatePayload(ctx, req, opts, baseModel)
@@ -479,10 +517,6 @@ func (e *WorkBuddyExecutor) ExecuteStream(ctx context.Context, auth *cliproxyaut
 	}
 	from := opts.SourceFormat
 	to := sdktranslator.FromString("openai")
-	translated, err = thinking.ApplyThinking(translated, req.Model, from.String(), to.String(), e.Identifier())
-	if err != nil {
-		return nil, err
-	}
 
 	httpResp, err := e.chatRequest(ctx, auth, translated, accessToken, userID, enterpriseID, domain)
 	if err != nil {
@@ -497,24 +531,21 @@ func (e *WorkBuddyExecutor) ExecuteStream(ctx context.Context, auth *cliproxyaut
 		return nil, workBuddyUpstreamError(httpResp.StatusCode, httpResp.Header.Get("Content-Type"), body)
 	}
 
-	out := make(chan cliproxyexecutor.StreamChunk, 1)
+	out := make(chan cliproxyexecutor.StreamChunk)
 	go func() {
 		defer close(out)
 		defer func() {
 			if errClose := httpResp.Body.Close(); errClose != nil {
-				log.Errorf("workbuddy executor: close stream body error: %v", errClose)
+				log.Errorf("%s executor: close stream body error: %v", region.Provider, errClose)
 			}
 		}()
 
 		emitErr := func(errCode error) {
+			reporter.publishFailure(ctx, errCode)
 			cliproxyauth.NotifyAccountRestricted(ctx, errCode)
 			select {
 			case out <- cliproxyexecutor.StreamChunk{Err: errCode}:
-			default:
-				select {
-				case out <- cliproxyexecutor.StreamChunk{Err: errCode}:
-				case <-ctx.Done():
-				}
+			case <-ctx.Done():
 			}
 		}
 
@@ -560,6 +591,10 @@ func (e *WorkBuddyExecutor) ExecuteStream(ctx context.Context, auth *cliproxyaut
 					}
 					chunks := sdktranslator.TranslateStream(ctx, to, from, req.Model, opts.OriginalRequest, translated, bytes.Clone(l), &param)
 					for i := range chunks {
+						if ctx.Err() != nil {
+							downstreamCanceled = true
+							break
+						}
 						select {
 						case out <- cliproxyexecutor.StreamChunk{Payload: []byte(chunks[i])}:
 						case <-ctx.Done():
@@ -641,7 +676,7 @@ func (e *WorkBuddyExecutor) ExecuteStream(ctx context.Context, auth *cliproxyaut
 		}
 		if errScan != nil {
 			recordAPIResponseError(ctx, e.cfg, errScan)
-			reporter.publishFailure(ctx)
+			reporter.publishFailure(ctx, errScan)
 			select {
 			case out <- cliproxyexecutor.StreamChunk{Err: errScan}:
 			case <-ctx.Done():
@@ -656,7 +691,7 @@ func (e *WorkBuddyExecutor) ExecuteStream(ctx context.Context, auth *cliproxyaut
 
 // chatRequest posts the payload to the official CLI /v2/chat/completions endpoint.
 func (e *WorkBuddyExecutor) chatRequest(ctx context.Context, auth *cliproxyauth.Auth, payload []byte, accessToken, userID, enterpriseID, domain string) (*http.Response, error) {
-	url := strings.TrimRight(workBuddyBaseURL, "/") + workBuddyChatPath
+	url := strings.TrimRight(e.effectiveBaseURL(), "/") + workBuddyChatPath
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(payload))
 	if err != nil {
 		return nil, err
@@ -692,8 +727,9 @@ func (e *WorkBuddyExecutor) chatRequest(ctx context.Context, auth *cliproxyauth.
 
 // Refresh exchanges the refresh token for a new access token and returns the updated auth.
 func (e *WorkBuddyExecutor) Refresh(ctx context.Context, auth *cliproxyauth.Auth) (*cliproxyauth.Auth, error) {
+	region := e.effectiveRegion()
 	if auth == nil {
-		return nil, fmt.Errorf("workbuddy: missing auth")
+		return nil, fmt.Errorf("%s: missing auth", region.Provider)
 	}
 	if cliproxyauth.IsAuthAccountRestricted(auth) {
 		return nil, &cliproxyauth.Error{
@@ -704,15 +740,15 @@ func (e *WorkBuddyExecutor) Refresh(ctx context.Context, auth *cliproxyauth.Auth
 	}
 	refreshToken := metaStringValue(auth.Metadata, "refresh_token")
 	if refreshToken == "" {
-		log.Debugf("workbuddy executor: no refresh token available, skipping refresh")
+		log.Debugf("%s executor: no refresh token available, skipping refresh", region.Provider)
 		return auth, nil
 	}
 
-	accessToken, userID, _, domain := workBuddyCredentials(auth)
-	authSvc := workbuddy.NewWorkBuddyAuth(e.cfg)
+	accessToken, userID, _, domain := workBuddyCredentialsForRegion(auth, region)
+	authSvc := workbuddy.NewWorkBuddyAuthWithRegion(e.cfg, region)
 	storage, err := authSvc.RefreshToken(ctx, accessToken, refreshToken, userID, domain)
 	if err != nil {
-		return nil, fmt.Errorf("workbuddy: token refresh failed: %w", err)
+		return nil, fmt.Errorf("%s: token refresh failed: %w", region.Provider, err)
 	}
 
 	updated := auth.Clone()
@@ -724,9 +760,16 @@ func (e *WorkBuddyExecutor) Refresh(ctx context.Context, auth *cliproxyauth.Auth
 		updated.Metadata["refresh_token"] = storage.RefreshToken
 	}
 	updated.Metadata["expires_at"] = storage.ExpiresAt
+	if region.Realm == "cn" && storage.ExpiresIn > 0 {
+		updated.Metadata["expires_in"] = storage.ExpiresIn
+	}
 	updated.Metadata["domain"] = storage.Domain
+	updated.Metadata["realm"] = region.Realm
 	if storage.UserID != "" {
 		updated.Metadata["uid"] = storage.UserID
+		if region.Provider == workbuddy.CNRegion.Provider {
+			updated.Metadata["user_id"] = storage.UserID
+		}
 	}
 	if storage.EnterpriseID != "" {
 		updated.Metadata["enterprise_id"] = storage.EnterpriseID
@@ -737,7 +780,7 @@ func (e *WorkBuddyExecutor) Refresh(ctx context.Context, auth *cliproxyauth.Auth
 	return updated, nil
 }
 
-// CountTokens is unsupported: WorkBuddy has no token counting endpoint.
+// CountTokens is unsupported: WorkBuddy/CodeBuddy has no token counting endpoint.
 func (e *WorkBuddyExecutor) CountTokens(_ context.Context, _ *cliproxyauth.Auth, _ cliproxyexecutor.Request, _ cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
-	return cliproxyexecutor.Response{}, fmt.Errorf("workbuddy: count tokens not supported")
+	return cliproxyexecutor.Response{}, fmt.Errorf("%s: count tokens not supported", e.Identifier())
 }
